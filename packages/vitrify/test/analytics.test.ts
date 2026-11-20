@@ -90,6 +90,130 @@ describe('umamiTag', () => {
 
     expect(tag).toContain('data-website-id="a&quot;b&lt;c"')
   })
+
+  // The rest of the tracker's documented attributes
+  // (https://umami.is/docs/tracker-configuration). One config with everything
+  // on, so a new option that is added to the type but never emitted here fails.
+  it('emits every tracker attribute that is configured', () => {
+    const tag = umamiTag({
+      websiteId: 'abc',
+      host: 'analytics.example.com',
+      sendTo: 'stats.example.com/',
+      autoPageview: false,
+      domains: ['example.com'],
+      tag: 'homepage-layout-a',
+      distinctId: 'user-123',
+      salt: '2026-10-30',
+      performance: true,
+      errors: true,
+      release: '1.4.2',
+      environment: 'staging',
+      excludeSearch: true,
+      excludeHash: true,
+      beforeSend: 'beforeSendHandler',
+      fetchCredentials: 'include'
+    })
+
+    expect(tag).toContain('data-host-url="https://stats.example.com"')
+    expect(tag).toContain('data-auto-pageview="false"')
+    expect(tag).toContain('data-tag="homepage-layout-a"')
+    expect(tag).toContain('data-distinct-id="user-123"')
+    expect(tag).toContain('data-salt="2026-10-30"')
+    expect(tag).toContain('data-performance="true"')
+    expect(tag).toContain('data-errors="true"')
+    expect(tag).toContain('data-release="1.4.2"')
+    expect(tag).toContain('data-environment="staging"')
+    expect(tag).toContain('data-exclude-search="true"')
+    expect(tag).toContain('data-exclude-hash="true"')
+    expect(tag).toContain('data-before-send="beforeSendHandler"')
+    expect(tag).toContain('data-fetch-credentials="include"')
+  })
+
+  it('leaves the optional attributes out when nothing asks for them', () => {
+    const tag = umamiTag({ websiteId: 'abc', host: 'analytics.example.com' })
+
+    for (const name of [
+      'data-host-url',
+      'data-auto-track',
+      'data-auto-pageview',
+      'data-tag',
+      'data-distinct-id',
+      'data-salt',
+      'data-salt-rotation',
+      'data-performance',
+      'data-errors',
+      'data-release',
+      'data-environment',
+      'data-exclude-search',
+      'data-exclude-hash',
+      'data-before-send',
+      'data-fetch-credentials'
+    ]) {
+      expect(tag).not.toContain(name)
+    }
+  })
+
+  it('emits autoTrack: false, which installs the tracker without using it', () => {
+    const tag = umamiTag({
+      websiteId: 'abc',
+      host: 'analytics.example.com',
+      autoTrack: false
+    })
+
+    expect(tag).toContain('data-auto-track="false"')
+  })
+
+  it('keeps release and environment out of a tag without error tracking', () => {
+    // They are error metadata; a tag that carries them without `data-errors`
+    // describes errors it never sends.
+    const tag = umamiTag({
+      websiteId: 'abc',
+      host: 'analytics.example.com',
+      release: '1.4.2',
+      environment: 'staging'
+    })
+
+    expect(tag).not.toContain('data-release')
+    expect(tag).not.toContain('data-environment')
+  })
+
+  it('warns instead of emitting a beforeSend function', () => {
+    const warn = console.warn
+    const warnings: string[] = []
+    console.warn = (message: string) => warnings.push(message)
+
+    try {
+      const tag = umamiTag({
+        websiteId: 'abc',
+        host: 'analytics.example.com',
+        beforeSend: ((_: unknown, payload: unknown) => payload) as never
+      })
+
+      expect(tag).not.toContain('data-before-send')
+      expect(warnings.join('\n')).toContain('analytics.umami.beforeSend')
+    } finally {
+      console.warn = warn
+    }
+  })
+
+  it('warns about a distinct id umami will truncate', () => {
+    const warn = console.warn
+    const warnings: string[] = []
+    console.warn = (message: string) => warnings.push(message)
+
+    try {
+      umamiTag({
+        websiteId: 'abc',
+        host: 'analytics.example.com',
+        distinctId: 'u'.repeat(51)
+      })
+
+      expect(warnings.join('\n')).toContain('analytics.umami.distinctId')
+      expect(warnings.join('\n')).toContain('50-character')
+    } finally {
+      console.warn = warn
+    }
+  })
 })
 
 describe('analyticsTags', () => {

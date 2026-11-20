@@ -140,6 +140,11 @@ export interface VitrifyAnalyticsConfig {
      */
     host: string
     /**
+     * Where the tracker sends, when that is not where the script is served from.
+     * Emitted as `data-host-url`; omit it for the usual case.
+     */
+    sendTo?: string
+    /**
      * Hostnames that count as visits, emitted as `data-domains`.
      *
      * Without it Umami records whatever host it was served from — so a preview
@@ -150,6 +155,45 @@ export interface VitrifyAnalyticsConfig {
     doNotTrack?: boolean
     /** Script name, for a self-hosted instance that renamed it. Default `script.js`. */
     scriptName?: string
+    /** `type` of the script tag. Default: no `type` attribute. */
+    scriptType?: string
+    /**
+     * Initialize the tracker at all. `false` emits `data-auto-track="false"`,
+     * which installs `window.umami` but tracks nothing by itself.
+     */
+    autoTrack?: boolean
+    /**
+     * Track page views automatically. `false` keeps everything else running,
+     * so `umami.track()` and performance collection still work (v3.2.0+).
+     */
+    autoPageview?: boolean
+    /** `data-tag`: group events under a name for filtering and A/B testing. */
+    tag?: string
+    /** `data-distinct-id`: identify the visitor from the first page view. 50 chars. */
+    distinctId?: string
+    /** `data-salt`: a value mixed into the server's session salt. Needs `ENABLE_CLIENT_SALT`. */
+    salt?: string
+    /** `data-salt-rotation`: derive the salt from the UTC time instead of `salt`. */
+    saltRotation?: 'hourly' | 'daily' | 'weekly' | 'monthly'
+    /** `data-performance`: collect Core Web Vitals (v3.1.0+). */
+    performance?: boolean
+    /** `data-errors`: capture uncaught exceptions and rejections (v3.5.0+). */
+    errors?: boolean
+    /** `data-release`: version attached to captured errors. Needs `errors`. 100 chars. */
+    release?: string
+    /** `data-environment`: environment attached to captured errors. Needs `errors`. 50 chars. */
+    environment?: string
+    /** `data-exclude-search`: drop the query string from tracked URLs. */
+    excludeSearch?: boolean
+    /** `data-exclude-hash`: drop the fragment from tracked URLs. */
+    excludeHash?: boolean
+    /**
+     * `data-before-send`: the name of a function on `window` that sees the
+     * payload before it is sent. A function value cannot be emitted and warns.
+     */
+    beforeSend?: string
+    /** `data-fetch-credentials`: `include` when a proxy in front of the collector needs cookies. */
+    fetchCredentials?: 'omit' | 'same-origin' | 'include'
   }
 }
 
