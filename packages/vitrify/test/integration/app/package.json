@@ -44,6 +44,7 @@
   },
   "devDependencies": {
     "@types/node": "26.6.6",
+    "@vitejs/plugin-basic-ssl": "^2.3.0",
     "@vitejs/plugin-vue": "6.0.10",
     "@vue/reactivity": "3.5.44",
     "@vue/runtime-core": "3.5.44",
@@ -51,7 +52,6 @@
     "@vue/server-renderer": "3.5.44",
     "@vue/shared": "3.5.44",
     "beasties": "0.5.5",
-    "devcert": "1.2.3",
     "fastify": "5.12.8",
     "npm-run-all": "4.1.5",
     "oxfmt": "^0.75.0",
