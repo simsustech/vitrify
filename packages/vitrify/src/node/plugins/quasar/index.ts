@@ -177,7 +177,12 @@ export const QuasarPlugin: VitrifyPlugin<QuasarPluginOptions> = async ({
               const {
                 proxy: { $q }
               } = instance
-              if ($q.onSSRHydrated !== void 0) $q.onSSRHydrated()
+              if ($q.onSSRHydrated === void 0) return
+              // After the next paint: the mounted tree may still be a `<Suspense>` fallback (a route
+              // layout is a lazy component), and Quasar's measurement would then land in the render
+              // that hydrates instead of after it.
+              const handOver = () => $q.onSSRHydrated()
+              requestAnimationFrame(() => setTimeout(handOver, 0))
             }
           ]
 
