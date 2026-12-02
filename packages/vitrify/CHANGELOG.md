@@ -1,5 +1,55 @@
 # vitrify
 
+## 0.33.0
+
+### Minor Changes
+
+- d7b152b: `vitrify.analytics.umami` now covers every attribute the Umami tracker reads
+  (https://umami.is/docs/tracker-configuration), not just the website id, host,
+  domains and Do Not Track.
+
+  New options, each emitted as the `data-*` attribute of the same name:
+  `performance` (`data-performance="true"`, the Core Web Vitals collection added
+  in Umami v3.1.0 — the question that started this), `errors`, `release`,
+  `environment`, `autoTrack`, `autoPageview`, `tag`, `distinctId`, `salt`,
+  `saltRotation`, `excludeSearch`, `excludeHash`, `sendTo` (`data-host-url`),
+  `beforeSend`, `fetchCredentials`, plus `scriptType` on the tag itself.
+
+  `release` and `environment` are omitted unless `errors` is on, because the
+  tracker only reads them for captured errors. A `beforeSend` function cannot
+  cross into HTML and is warned about; only the name of a function on `window`
+  is emitted. So is a `distinctId`, `release` or `environment` beyond Umami's
+  length limit, which the tracker would otherwise truncate silently.
+
+  `host` is still the tag's `src` origin and is never sent as `data-host-url`:
+  a site that serves the script and collects elsewhere sets `sendTo`.
+
+  Tests: `test/analytics.test.ts` grows to 17 cases over the tag builder;
+  `test/analytics-injection.test.ts` (2 cases) covers the step that test could not
+  — a real `vitrify.config.*`, read by `baseConfig`, producing the attributes in
+  the head, and an app that configures nothing producing no tag. Its fixtures are
+  written into `os.tmpdir()`, so nothing extra is committed.
+
+### Patch Changes
+
+- 78e1b0a: The Quasar post-hydration handoff now happens after the next paint, so a `<Suspense>` boundary has
+  finished rendering before Quasar measures the window.
+
+  `QLayout` binds `min-height` from `$q.screen.height` and `QPage` derives its own `min-height` from the
+  same measurement, while `Screen` refuses to measure until `$q.onSSRHydrated()` runs. vitrify called it
+  in the app wrapper's `onMounted` — which is _before_ the render that hydrates whenever the mounted tree
+  is still a Suspense fallback, as it is for a lazily loaded route layout. The client's first render then
+  carried a height the server could not have produced: Vue reports a hydration mismatch, treats it as
+  check-only, and the DOM keeps the server's `min-height: 0px`, so the shell stays collapsed for the life
+  of the page.
+
+  The handoff is now scheduled on the frame after mount. Nothing in the app changes: no
+  `manualPostHydrationTrigger`, no `$q.onSSRHydrated()` call in application code.
+
+  Measured in an SSR+PWA consumer app at 1280×800 and 1400×900, five loads each on the dev server and on
+  a production build: zero hydration-mismatch warnings, `min-height: 800px` written by `QLayout` itself,
+  `.q-page` at `719px`.
+
 ## 0.32.0
 
 ### Minor Changes
