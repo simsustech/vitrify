@@ -25,6 +25,9 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v6
         with:
+          # pnpm stage publish landed in pnpm 11.3, and changesets refuses to
+          # stage below it. Kept at 11 to match ci.yaml, which installs from the
+          # same lockfile.
           version: 11
           run_install: false
 
@@ -34,18 +37,27 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      # The release is staged, never published directly: the NPM_TOKEN secret is
+      # a stage-only granular token, which publishes nothing. `pnpm stage
+      # publish` authenticates with any token and defers 2FA to the approve
+      # step, which a maintainer runs (`pnpm stage list`, `pnpm stage approve
+      # <stage-id>`) once the version has been reviewed.
+      - name: Verify the toolchain can stage
+        run: |
+          pnpm stage --help > /dev/null
+          npm --version | awk -F. '{ if ($1 < 11 || ($1 == 11 && $2 < 15)) { print "::error::npm " $0 " cannot stage; npm >= 11.15.0 is required"; exit 1 } }'
+
       - name: Install dependencies
         run: pnpm install
 
       - name: Build Packages
         run: pnpm run build
 
-      # pnpm does not read a bare NPM_TOKEN env var; it authenticates only from
-      # a `//registry.npmjs.org/:_authToken=` line in .npmrc. changesets/action
-      # v1 wrote that file itself, v2 does not, so since the v2 bump in
-      # 059fed5f `changeset publish` ran `pnpm publish` unauthenticated and npm
-      # answered the PUT with `404 {"error":"Not found"}`. That is how the
-      # vitrify@0.28.3 publish failed; nothing else authenticates it.
+      # A stage-only token still authenticates through .npmrc — `npm stage
+      # publish` needs it just as `npm publish` did. pnpm reads only a
+      # `//registry.npmjs.org/:_authToken=` line, never a bare NPM_TOKEN env var,
+      # and changesets/action v2 does not write one; without this step the stage
+      # request goes out unauthenticated.
       - name: Configure npm auth
         run: |
           if [ -z "${NPM_TOKEN}" ]; then
@@ -56,6 +68,11 @@ jobs:
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+      # `publish-script` runs `changeset publish --stage` (stagedPublishing is set
+      # in .changeset/config.json), which shells out to `pnpm stage publish` per
+      # package. Git tags are still created at staging time, by design: a tag on
+      # a version that is awaiting approval is the record that the stage was
+      # requested.
       - name: Create Release Pull Request or Publish to npm
         id: changesets
         uses: changesets/action@v2
@@ -67,3 +84,14 @@ jobs:
           # Kept for compatibility; the auth that actually reaches pnpm is the
           # .npmrc written by "Configure npm auth" above.
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Report the staged versions
+        if: steps.changesets.outputs.published == 'true'
+        env:
+          PUBLISHED_PACKAGES: ${{ steps.changesets.outputs.published-packages }}
+        run: |
+          echo "Staged for approval (a maintainer promotes each one with 2FA):"
+          jq -r '.[] | "  \(.name)@\(.version)"' <<<"$PUBLISHED_PACKAGES"
+          echo
+          echo "Review:  pnpm stage list"
+          echo "Promote: pnpm stage approve <stage-id>"

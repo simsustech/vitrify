@@ -10,6 +10,7 @@ ISSUES.md
 /.npmrc
 .pi/RUN.md
 .pi/plans/
+.pi/runs/
 .pi/notes/
 .pi/research/
 .pi/evidence/
