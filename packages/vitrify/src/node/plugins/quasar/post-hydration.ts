@@ -1,22 +1,16 @@
 import type { QuasarPluginOptions } from './index.js'
 
 /**
- * The `onAppMounted` hook that hands the client over to Quasar — or `undefined` when the app
- * keeps that decision.
+ * `$q.onSSRHydrated()` — the moment the client takes over from the prerendered document.
  *
- * `Screen` refuses to measure the window until `$q.onSSRHydrated()` runs, so the moment of that
- * call is the moment `$q.screen` stops being the server's placeholder (`xs`, 0x0). It cannot be
- * the app wrapper's mount: a route whose `setup()` awaits sits behind a `<Suspense>` boundary, and
- * Vue hydrates that subtree *after* the wrapper mounted. Measuring first makes the subtree's
- * hydrating render disagree with the prerendered document on every screen-dependent value — a
- * class, a text, a style — and `QLayout` keeps the server's `min-height: 0px` for the page's whole
- * life, because Vue treats a mismatch as check-only.
+ * `Screen` holds the server's placeholder (`xs`, 0x0) until this runs, and `QLayout` writes
+ * `min-height` from `$q.screen.height` as an inline style. Firing it before the tree that renders
+ * the layout has hydrated makes the client's style disagree with the document the server sent; a
+ * hydration mismatch is check-only, so the DOM keeps `min-height: 0px` for the life of the page.
  *
- * Measured on a consumer app at 1440x900 and 390x844: four warnings with the mount trigger, zero
- * with the boundary's `@resolve`, and `QLayout` writing `min-height: 900px` itself.
- *
- * `manualPostHydrationTrigger` is Quasar CLI's own name for the switch, so an app moving between
- * the two understands it already.
+ * `manualPostHydrationTrigger` keeps Quasar CLI's meaning exactly: `true` means the app calls
+ * `$q.onSSRHydrated()` itself, so vitrify does not; the default `false` lets vitrify fire it from
+ * `RootComponent` after that wrapper's `onMounted`.
  */
 export const postHydrationHook = (
   config: QuasarPluginOptions
@@ -25,6 +19,9 @@ export const postHydrationHook = (
       instance: { proxy: { $q: { onSSRHydrated?: () => void } } }
     }) => Promise<void>)
   | undefined => {
+  // Quasar CLI's own semantics: `true` means the app calls `$q.onSSRHydrated()` itself, so
+  // vitrify must not. `false` (the default) means the framework fires it — from `RootComponent`,
+  // after that wrapper has mounted.
   if (config.manualPostHydrationTrigger === true) return undefined
 
   return async ({ instance }) => {
@@ -32,10 +29,8 @@ export const postHydrationHook = (
       proxy: { $q }
     } = instance
     if ($q.onSSRHydrated === void 0) return
-    // Bind it: the narrowing above does not survive into the callback.
+    // One frame on, so this runs after the paint that hydrates rather than inside it.
     const handOver = $q.onSSRHydrated
-    // After the next paint: the mounted tree may still be a `<Suspense>` fallback, and the
-    // measurement would then land in the render that hydrates instead of after it.
     requestAnimationFrame(() => setTimeout(handOver, 0))
   }
 }

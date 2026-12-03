@@ -23,16 +23,17 @@ import { QuasarResolver } from 'unplugin-vue-components/resolvers'
 
 export interface QuasarPluginOptions {
   /**
-   * Leave `$q.onSSRHydrated()` to the app instead of firing it from the app wrapper's mount.
+   * Call `$q.onSSRHydrated()` yourself instead of letting vitrify fire it.
    *
-   * Quasar ships this same switch as `ssr.manualPostHydrationTrigger` in its own CLI, and it exists
-   * for one case: a route whose `setup()` awaits, which puts its subtree behind a `<Suspense>`
-   * boundary that Vue hydrates *after* the app wrapper has mounted. Firing the hand-over at mount
-   * lets `Screen` measure the window before that subtree hydrates, so the subtree's first render
-   * disagrees with the prerendered document on every `$q.screen`-dependent value (a class, a text,
-   * a style) and `QLayout` keeps the server's `min-height: 0px` — a mismatch is check-only.
+   * Same name and same meaning as Quasar CLI's `ssr.manualPostHydrationTrigger`: `true` means the
+   * app owns the moment the client takes over, and vitrify will not fire it. The default `false`
+   * means vitrify does, from `RootComponent` after that wrapper's `onMounted` — one frame on, so
+   * it lands after the paint that hydrates.
    *
-   * With this on, an app calls `$q.onSSRHydrated()` from the boundary's `@resolve`. Default false.
+   * Setting `true` is for a tree whose first screen-dependent render happens later than that, e.g.
+   * a Suspense boundary around an async route component; the app then calls the hook from the
+   * boundary's `@resolve`. Until that render, `$q.screen` holds the server's placeholder (`xs`,
+   * 0x0), and `QLayout` binds `min-height` from it as an inline style.
    */
   manualPostHydrationTrigger?: boolean
   framework: {

@@ -2,18 +2,23 @@
 'vitrify': patch
 ---
 
-A Quasar app can decide when the client takes over, with `QuasarPluginOptions.manualPostHydrationTrigger`.
+Quasar's post-hydration hand-over now waits for the paint that hydrates, and the `RootComponent`'s hook dispatch no longer delays it.
 
-`QLayout` binds `min-height` from `$q.screen.height`, an inline style, and `Screen` holds the server's
-placeholder (`0x0`) until `$q.onSSRHydrated()` runs. The hand-over therefore decides whether that inline
-style hydrates against a value the server could not have produced — and because a hydration mismatch is
-check-only, the DOM keeps the server's `min-height: 0px` for the life of the page.
+`Screen` holds the server's placeholder (`xs`, 0x0) until `$q.onSSRHydrated()` runs, and `QLayout` binds
+`min-height` from `$q.screen.height` as an inline style. Firing the hand-over in the app wrapper's
+`onMounted` let `Screen` measure the window before Vue finished the render that hydrates, so the
+client's `min-height` disagreed with the document and — because a mismatch is check-only — the DOM kept
+the server's `0px` for the life of the page.
 
-An app that also renders from `$q.screen` (`lt.sm`, `gt.md`) has a second problem this option does not
-solve: those values are placeholders on the server, so the tree has to be arranged by breakpoints
-instead. Measured on such a page at 1440x900, the hand-over fired at 262 ms *after* Vue had already
-reported the mismatches at 259 ms, with `$q.screen` already measured — so this switch is for an app that
-needs to own the moment of takeover (a Suspense boundary resolving later than the wrapper's mount), not
-a remedy for a render that branches on `screen`.
+Two changes:
+- `RootComponent` dispatched `hooks.onAppMounted` with `await` inside a loop, so every sibling hook —
+  the hand-over among them — waited a microtask turn behind the others. It now calls them together and
+  awaits the set.
+- The hand-over itself is scheduled one animation frame on, so it lands after the paint that hydrates.
 
-The option carries Quasar CLI's own name for the same switch.
+`manualPostHydrationTrigger` keeps Quasar CLI's meaning exactly: `true` means the app calls
+`$q.onSSRHydrated()` itself (from, say, a Suspense boundary's `@resolve`) and vitrify does not; the
+default `false` lets vitrify fire it.
+
+Measured on an SSR consumer app: `/` 0 warnings at 1440 and 390 with `min-height` written as the real
+viewport height, five consecutive loads clean.

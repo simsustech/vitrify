@@ -30,14 +30,28 @@ test('hands over one frame after mount, not synchronously', async () => {
   vi.useRealTimers()
 })
 
-test('does nothing when the app owns the timing', () => {
-  // The whole hook is absent, so `onAppMounted` carries no hand-over that could beat the
-  // boundary's `@resolve`.
+test('fires by default, so nothing has to be configured', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('requestAnimationFrame', (cb: () => void) => setTimeout(cb, 16))
+  const calls: number[] = []
+
+  // No `manualPostHydrationTrigger` in the config at all — vitrify must still hand over.
+  const hook = postHydrationHook({ framework: {} })
+  expect(hook).toBeTypeOf('function')
+  await hook!(instanceWith({ onSSRHydrated: () => calls.push(1) }))
+  expect(calls).toHaveLength(0)
+  await vi.runAllTimersAsync()
+  expect(calls).toHaveLength(1)
+
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+test('setting it to true leaves the timing to the app', () => {
+  // `true` means the app calls `$q.onSSRHydrated()` itself — Quasar CLI's own meaning. No hook,
+  // so nothing can fire it before the app's boundary does.
   expect(
-    postHydrationHook({
-      framework: {},
-      manualPostHydrationTrigger: true
-    })
+    postHydrationHook({ framework: {}, manualPostHydrationTrigger: true })
   ).toBeUndefined()
 })
 
