@@ -6,6 +6,7 @@ import type {
   OnAppCreatedHook
 } from '../../vitrify-config.js'
 import { autoDarkScript } from './dark-mode.js'
+import { postHydrationHook } from './post-hydration.js'
 import type { VitrifyPlugin } from '../index.js'
 import { findDepPkgJsonPath } from 'vitefu'
 import {
@@ -21,6 +22,19 @@ import type { QuasarFonts } from '@quasar/extras'
 import { QuasarResolver } from 'unplugin-vue-components/resolvers'
 
 export interface QuasarPluginOptions {
+  /**
+   * Leave `$q.onSSRHydrated()` to the app instead of firing it from the app wrapper's mount.
+   *
+   * Quasar ships this same switch as `ssr.manualPostHydrationTrigger` in its own CLI, and it exists
+   * for one case: a route whose `setup()` awaits, which puts its subtree behind a `<Suspense>`
+   * boundary that Vue hydrates *after* the app wrapper has mounted. Firing the hand-over at mount
+   * lets `Screen` measure the window before that subtree hydrates, so the subtree's first render
+   * disagrees with the prerendered document on every `$q.screen`-dependent value (a class, a text,
+   * a style) and `QLayout` keeps the server's `min-height: 0px` — a mismatch is check-only.
+   *
+   * With this on, an app calls `$q.onSSRHydrated()` from the boundary's `@resolve`. Default false.
+   */
+  manualPostHydrationTrigger?: boolean
   framework: {
     components?: (keyof QuasarComponents)[]
     directives?: (keyof QuasarDirectives)[]
@@ -172,19 +186,12 @@ export const QuasarPlugin: VitrifyPlugin<QuasarPluginOptions> = async ({
             }
           })()
 
-          const onAppMountedHooks: OnAppMountedHook[] = [
-            async ({ instance }) => {
-              const {
-                proxy: { $q }
-              } = instance
-              if ($q.onSSRHydrated === void 0) return
-              // After the next paint: the mounted tree may still be a `<Suspense>` fallback (a route
-              // layout is a lazy component), and Quasar's measurement would then land in the render
-              // that hydrates instead of after it.
-              const handOver = () => $q.onSSRHydrated()
-              requestAnimationFrame(() => setTimeout(handOver, 0))
-            }
-          ]
+          // See `postHydrationHook`: the hand-over is scheduled after the paint, and an app that
+          // owns the timing (`manualPostHydrationTrigger`) gets none at all.
+          const handOver = postHydrationHook(quasarConf)
+          const onAppMountedHooks: OnAppMountedHook[] = handOver
+            ? [handOver]
+            : []
 
           const onAppCreatedHooks: OnAppCreatedHook[] = [
             async ({ app, ssrContext, staticImports }) => {
