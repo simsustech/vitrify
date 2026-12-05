@@ -27,3 +27,4 @@ export type VitrifyPlugin<Options> = ({
 
 export * from './quasar/index.js'
 export * from './pinia/index.js'
+export * from './review/index.js'

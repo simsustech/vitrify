@@ -82,10 +82,15 @@ export async function createVitrifyDevServer({
         ...configBase.server,
         host,
         port,
+        // An app that overrides `server.hmr` gets it: a dev server behind a proxy (a review session
+        // on the app's own origin) cannot reach a second port, because the proxy only publishes one.
+        // Vite can carry the socket on the main port, so that is the app's call to make. When the app
+        // says nothing the separate ws port stands, so nothing changes for the ordinary case.
         hmr: {
           protocol: configBase.server?.https ? 'wss' : 'ws',
           port: wsPort,
-          clientPort: wsPort
+          clientPort: wsPort,
+          ...((configBase.server?.hmr as Record<string, unknown>) ?? {})
         }
       }
     },
@@ -211,10 +216,31 @@ export async function createServer({
         host
       })
     }
+    // Vite's own middleware chain has to run on the server that actually listens. In `-m fastify`
+    // the app IS that server, but nothing mounted `vite.middlewares`, so every route a Vite plugin
+    // registers with `configureServer` answered 404 — including a review API mounted that way.
+    // `fastify-ssr-plugin` mounts it for the `-m ssr` shape; this covers the fastify shape, with the
+    // same `middie` bridge (idempotent: `'use' in app` means it is already registered).
+    if (!('use' in app)) {
+      const middie = (await import('@fastify/middie')).default
+      // @ts-expect-error middie decorates `use` at runtime
+      await app.register(middie)
+    }
+    ;(app as any).use(vite.middlewares)
     await app.listen({
       port: Number(port || 3000),
       host
     })
+    // Vite's own httpServer never listened here, so anything waiting on its 'listening' event —
+    // a review plugin writing its session record, for one — has to be told now that the real port
+    // exists. Without this the journal has no session.json and no client can find the API.
+    // The address comes from the server that actually listened, not from Vite's (absent here).
+    const bound = app.server.address()
+    if (bound && typeof bound === 'object') {
+      for (const plugin of vite.config.plugins) {
+        ;(plugin as any)?.announceSession?.(bound)
+      }
+    }
     server = app.server
 
     if (ssr === 'fastify') {

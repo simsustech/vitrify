@@ -302,9 +302,14 @@ export const baseConfig = async ({
   const vitrifyPlugins: Plugin[] = []
   if (vitrifyConfig.vitrify?.plugins) {
     for (const vitrifyPluginConfig of vitrifyConfig.vitrify.plugins) {
+      // `command` and `mode` are part of the plugin contract (`VitrifyPlugin` declares them,
+      // `ReviewPlugin` gates on them) and were not being passed: a plugin that is dev-only took
+      // `command === undefined` on every run and returned no plugins, so it could never mount.
       const vitrifyPlugin = await vitrifyPluginConfig.plugin({
         ssr,
         pwa: isPwa,
+        command,
+        mode,
         options: vitrifyPluginConfig.options
       })
       if ('plugin' in vitrifyPlugin) {
