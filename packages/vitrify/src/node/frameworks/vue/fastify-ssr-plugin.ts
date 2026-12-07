@@ -26,6 +26,11 @@ export interface FastifySsrOptions {
   baseUrl?: string
   provide?: ProvideFn
   vitrifyDir?: URL
+  /**
+   * The running dev server, when the caller has one. Reused rather than duplicated: a second Vite
+   * over the same app carries its own plugin chain, so the document it renders misses every document
+   * hook (the review capture, for one) that the outer server's plugins provide.
+   */
   vite?: ViteDevServer
   // frameworkDir?: URL
   onAppRendered?: OnAppRenderedHook[]
@@ -34,6 +39,8 @@ export interface FastifySsrOptions {
   publicDir?: URL
   mode?: string
   host?: string
+  /** The port fastify will listen on; the renderer's HMR client is told to use this one. */
+  port?: number
 }
 
 const fastifySsrPlugin: FastifyPluginAsync<FastifySsrOptions> = async (
@@ -42,6 +49,9 @@ const fastifySsrPlugin: FastifyPluginAsync<FastifySsrOptions> = async (
 ) => {
   options.baseUrl = options.baseUrl || '/'
   options.mode = options.mode || process.env.MODE || import.meta.env.MODE
+  // The dev server that is already running, when there is one. Using it instead of starting another
+  // is the whole point: a second Vite over the same app has its own plugin chain, so the document
+  // it renders misses every document hook the outer server's plugins provide.
   options.appDir = options.appDir || new URL('../../..', import.meta.url)
 
   if (
@@ -56,21 +66,36 @@ const fastifySsrPlugin: FastifyPluginAsync<FastifySsrOptions> = async (
 
     options.appDir = options.appDir || new URL('../../..', import.meta.url)
 
-    const { createVitrifyDevServer } = await import('vitrify/dev')
-    const vite = await createVitrifyDevServer({
-      appDir: options.appDir,
-      ssr: 'ssr',
-      framework: 'vue',
-      base: options.baseUrl,
-      host: options.host
-    })
+    // Reuse the running server when the caller handed one over; only a standalone registration
+    // (no outer dev server to borrow from) starts its own.
+    let vite = options.vite
+    let ownVite = false
+    if (!vite) {
+      const { createVitrifyDevServer } = await import('vitrify/dev')
+      vite = await createVitrifyDevServer({
+        appDir: options.appDir,
+        ssr: 'ssr',
+        framework: 'vue',
+        base: options.baseUrl,
+        host: options.host,
+        // This server renders the document, so it is the one whose module graph the page's HMR
+        // client must talk to. Fastify owns the port, and Vite's documented way to share it is
+        // `server.ws.server`: the websocket upgrades arrive on fastify's own HTTP server instead of
+        // a side port nobody published.
+        wsServer: (fastify as any).server,
+        wsPort: options.port
+      })
+      ownVite = true
+    }
 
     if (!('use' in fastify)) {
       const middie = (await import('@fastify/middie')).default
       // @ts-expect-error undefined
       await fastify.register(middie)
     }
-    fastify.use(vite.middlewares)
+    // Mounting a borrowed server's middleware a second time is what made the two chains diverge:
+    // the outer server already mounted it, so only a server this plugin started needs mounting.
+    if (ownVite) fastify.use(vite.middlewares)
 
     fastify.get(`${options.baseUrl}*`, async (req, res) => {
       try {

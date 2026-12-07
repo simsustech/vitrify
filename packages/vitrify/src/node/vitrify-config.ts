@@ -89,6 +89,8 @@ export type OnSetupHook = (
   fastify: FastifyInstance,
   options?: {
     vite?: ViteDevServer
+    /** The run the hook was registered for: `development` in a dev server, else production. */
+    mode?: string
   }
 ) => any
 
