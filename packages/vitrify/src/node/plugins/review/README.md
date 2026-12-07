@@ -71,9 +71,14 @@ identity.
 | Injects a dev-only capture module for the page's errors               | Paint anything into the page, or prevent any click |
 | Ships nothing in a build (`apply: 'serve'`, `command !== 'dev'`)      | Exist in `vite build` output at all                |
 
-The ten paths: `GET /state`; `POST /note`, `/handle`, `/reply`, `/question`, `/answer`, `/done`,
-`/decision`, `/round`, `/diag`; plus `GET /diag` (the page's error tail). Everything else falls
-through to Vite — the app owns its own routes.
+The paths: `GET /state`; `POST /note`, `/handle`, `/reply`, `/question`, `/answer`, `/done`,
+`/decision`, `/round`, `/diag`; plus `GET /diag` (the page's error tail) and `GET /review/health`.
+Everything else falls through to Vite — the app owns its own routes.
+
+`/review/health` is deliberately **not** `/health`: apps very often own that name themselves (a
+platform probe, `registerHealthRoutes`), and where they do the app's route answers first and the
+plugin's health silently never mounts — a 200 describing the database while the reviewer's journal
+may be unwritable.
 
 ## The agent's side
 

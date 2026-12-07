@@ -158,8 +158,8 @@ test('replay: a restarted API comes back with the round the reviewer left', asyn
   expect(second.state().open).toBe(1)
 })
 
-test('GET /health answers with where it lives, and says so when a note cannot be written', async () => {
-  const health = await (await fetch(`${base}/health`)).json()
+test('GET /review/health answers with where it lives, and says so when a note cannot be written', async () => {
+  const health = await (await fetch(`${base}/review/health`)).json()
   expect(health.ok).toBe(true)
   expect(health.journal).toBe(join(journalDir, 'journal.jsonl'))
   expect(health.title).toBe('Test review')
@@ -171,7 +171,7 @@ test('GET /health answers with where it lives, and says so when a note cannot be
   expect(typeof health.round).toBe('number')
 })
 
-test('GET /health reports a journal it cannot write, instead of a healthy 200', async () => {
+test('GET /review/health reports a journal it cannot write, instead of a healthy 200', async () => {
   // A read-only root is how a full disk or a container-mounted dir presents itself: the POST would
   // fail and the note the reviewer typed would be gone, while `/state` still answered 200.
   const readOnly = join(journalDir, '..', `ro-${process.pid}`)
@@ -182,7 +182,7 @@ test('GET /health reports a journal it cannot write, instead of a healthy 200', 
     expect(api.state().rev).toBe(0)
     const health = await new Promise<any>((resolve, reject) => {
       const req: any = {
-        url: '/health',
+        url: '/review/health',
         method: 'GET',
         headers: {},
         on() {},

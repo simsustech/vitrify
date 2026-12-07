@@ -111,6 +111,44 @@ const clientCapture = `
 `
 
 /**
+ * One `createReviewApi` per journal directory, process-wide. A review server is "the server for this
+ * journal", not "a server per Vite instance": two instances replaying the same file disagree the
+ * moment one of them appends, which reads as notes vanishing and `/state` contradicting `/review/health`.
+ * Keyed by resolved dir so two relative `dir`s that name the same journal share one API.
+ */
+type SharedEntry = {
+  api: ReturnType<typeof createReviewApi>
+  /** The port is shared with the API, not per mount: only one mount announces, and `/review/health`
+   *  must report the port the server is really on, whichever mount happened to ask. */
+  port: { current: number | null }
+}
+
+const apisByDir = new Map<string, SharedEntry>()
+
+function sharedApi(
+  dir: string,
+  title: string,
+  initialPort: () => number | null
+): ReturnType<typeof createReviewApi> & {
+  sharedPort: { current: number | null }
+} {
+  const key = resolve(dir)
+  const existing = apisByDir.get(key)
+  if (existing) {
+    // A second mount reuses the state that was already replayed, and the port cell that the
+    // announcing mount will fill in.
+    return Object.assign(existing.api, { sharedPort: existing.port })
+  }
+  const port = { current: null as number | null }
+  const api = createReviewApi({ root: dir, title, port: () => port.current })
+  // The caller's own plan for the port is honoured only until someone announces the real one.
+  if (initialPort() !== null) port.current = initialPort()
+  const entry: SharedEntry = { api, port }
+  apisByDir.set(key, entry)
+  return Object.assign(api, { sharedPort: port })
+}
+
+/**
  * The raw Vite plugin, for plain-Vite apps and for vitrify itself (`ReviewPlugin` wraps it).
  * Answers only the ten API paths — the app, its modules and the HMR websocket all fall through.
  */
@@ -119,7 +157,9 @@ export function reviewVitePlugin({
   title = 'Review',
   onSession
 }: ReviewPluginOptions = {}): Plugin {
-  let api: ReturnType<typeof createReviewApi>
+  let api: ReturnType<typeof createReviewApi> & {
+    sharedPort: { current: number | null }
+  }
   /** Write (or rewrite) the session record once the port is known — set by `configureServer`. */
   let announceSession: ((address?: { port: number } | null) => void) | undefined
   /** The port the real server bound, once known — fastify mode never has it on Vite's server. */
@@ -161,12 +201,11 @@ export function reviewVitePlugin({
           }
         }
       }
-      api = createReviewApi({
-        root: journalDir,
-        title,
-        // Read at request time: a server that binds a free port has no port until it listens.
-        port: () => boundPort
-      })
+      // One API per journal, shared by every server that carries this plugin. Two dev servers over
+      // one app (the outer one plus the SSR plugin's) mount the review API in both, and with an
+      // instance each they diverge: the notes arrive at one and `/state` answers from the other.
+      // `apply` keeps the state in memory, so a shared instance is what makes them one journal.
+      api = sharedApi(journalDir, title, () => boundPort)
       server.middlewares.use((req: any, res: any, next: any) => {
         const pathname = new URL(req.url, 'http://localhost').pathname
         if (!ROUTES.has(pathname)) return next()
@@ -205,6 +244,9 @@ export function reviewVitePlugin({
           at: new Date().toISOString()
         }
         boundPort = bound.port
+        // Tell the shared cell too: the instance `/review/health` answers from may have been created
+        // by a different mount, and a null port there is a diagnostic that lies.
+        api.sharedPort.current = bound.port
         writeFileSync(sessionFile, JSON.stringify(session, null, 2) + '\n')
         onSession?.(session)
         server.config.logger.info(
@@ -226,14 +268,20 @@ export function reviewVitePlugin({
       if (id === '\0vitrify-review-client') return clientCapture
       return null
     },
+    // One hook for both shapes: a plain dev server (Vite owns the document) and an SSR render
+    // (the template comes from a build). Vite injects the returned tag; the string replacement
+    // covers a document Vite builds but does not inject into.
     transformIndexHtml(html: string) {
+      const tag =
+        '<script type="module" src="/@vitrify-review-client"></script>'
+      if (html.includes('@vitrify-review-client')) return html
       return {
-        html,
+        html: html.replace('</head>', `    ${tag}\n  </head>`),
         tags: [
           {
             tag: 'script',
             attrs: { type: 'module', src: '/@vitrify-review-client' },
-            injectTo: 'body-prepend'
+            injectTo: 'head'
           }
         ]
       }

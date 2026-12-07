@@ -82,6 +82,8 @@ export interface ReviewApi {
   shotsDir: string
   /** The diag stream's writer, shared by POST /diag and the HMR-socket listener. */
   writeDiag: (entry: Record<string, unknown>) => void
+  /** Re-point the reported port, for a second server mounting the same journal. */
+  setPort: (next: () => number | null) => void
 }
 
 /**
@@ -128,6 +130,8 @@ export function createReviewApi({
       return false
     }
   }
+
+  let portOf = port
 
   let rev = 0
   let round = 1
@@ -489,12 +493,12 @@ export function createReviewApi({
     // "Is the loop alive" in one request, and the one answer that is not a liveness ping: a review
     // whose journal cannot be written loses the note the reviewer just typed, and a 200 would hide
     // that. `rev`/`round` come from memory, so this never reads the journal.
-    if (route === 'GET /health') {
+    if (route === 'GET /review/health') {
       return json(res, 200, {
         ok: true,
         journal: journalPath,
         title,
-        port: port(),
+        port: portOf(),
         rev,
         round,
         writable: isWritable()
@@ -547,11 +551,19 @@ export function createReviewApi({
     )
   }
 
-  return { handler, state, journalPath, shotsDir, writeDiag }
+  const setPort = (next: () => number | null) => {
+    portOf = next
+  }
+
+  return { handler, state, journalPath, shotsDir, writeDiag, setPort }
 }
 
 export const REVIEW_API_PATHS = [
-  '/health',
+  // Not `/health`: an app very often owns that name itself (`registerHealthRoutes`, a probe the
+  // platform scrapes), and then the app's route answers first and the review health silently never
+  // mounts — a 200 that describes the database while the reviewer's journal may be unwritable.
+  // Namespacing under the plugin's own path makes the collision impossible rather than likely.
+  '/review/health',
   '/state',
   '/note',
   '/handle',
