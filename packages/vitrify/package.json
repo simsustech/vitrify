@@ -82,6 +82,7 @@
     "cross-env": "^10.1.0",
     "devalue": "^6.0.3",
     "fastify": "^5.12.8",
+    "fastify-plugin": "^5.0.1",
     "glob": "^14.0.3",
     "happy-dom": "^21.0.4",
     "is-port-reachable": "^4.0.0",

@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify'
+import fastifyPlugin from 'fastify-plugin'
 import fastifyStatic from '@fastify/static'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
@@ -43,7 +44,7 @@ export interface FastifySsrOptions {
   port?: number
 }
 
-const fastifySsrPlugin: FastifyPluginAsync<FastifySsrOptions> = async (
+const ssrPluginBody: FastifyPluginAsync<FastifySsrOptions> = async (
   fastify,
   options
 ) => {
@@ -399,6 +400,23 @@ const loadSSRAssets = async (
     throw new Error('Unable to load SSR asset files')
   }
 }
+
+/**
+ * Wrapped in `fastify-plugin` so registering this does NOT open an encapsulated context.
+ *
+ * Without it the plugin's own scope owns every hook it adds — and `@fastify/middie` installs one
+ * `onRequest` hook. Scoped, that hook runs only for routes registered in this plugin, which is
+ * exactly one: the `GET` catch-all. Every other method then falls to fastify's router, matches no
+ * route, and answers 404 *before* the middleware chain is consulted. That is why a review plugin
+ * mounted as a Vite middleware could read `GET /state` on this shape and could not accept a single
+ * `POST /note` — the notes never reached Vite at all.
+ *
+ * A root-level `onRequest` hook does run for unmatched routes (measured), so `fastify-plugin` is the
+ * whole fix: the chain sees every method again.
+ */
+const fastifySsrPlugin = fastifyPlugin(ssrPluginBody, {
+  name: 'vitrify-fastify-ssr'
+})
 
 export { fastifySsrPlugin, renderHtml, loadSSRAssets }
 export type FastifySsrPlugin = typeof fastifySsrPlugin
