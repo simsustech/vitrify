@@ -551,3 +551,46 @@ test('GET /notes reports the kind of event that woke it, not just notes', async 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+/**
+ * A question blocks the page's verdict until it is answered — so a question asked in error (or one
+ * the page moved past) could only be removed by an answer nobody wanted. The tombstone is the same
+ * one notes use: the journal keeps it, `state()` reports it withdrawn, and `waiting` stops being true.
+ */
+test('POST /retract withdraws a question, and the page stops waiting on it', async () => {
+  const dir = await freshJournal('retract-question')
+  const api = createReviewApi({ root: dir, title: 'Questions' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  const post = (path: string, body: unknown) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((r) => r.json())
+  try {
+    const asked = await post('/question', {
+      question: 'Where should the time live?',
+      options: [{ label: 'Inline' }, { label: 'Hover' }],
+      page: '/x'
+    })
+    expect(api.state().waiting).toBe(true)
+    const retractedQuestion = await post('/retract', {
+      questionId: asked.id,
+      reason: 'the page moved past this question'
+    })
+    expect(retractedQuestion.ok).toBe(true)
+    const state = api.state()
+    expect(state.waiting).toBe(false)
+    expect(state.questions[0].status).toBe('withdrawn')
+    expect(state.retracted).toContain(asked.rev)
+    // A restart replays the tombstone, so the block does not come back.
+    expect(
+      createReviewApi({ root: dir, title: 'Questions' }).state().waiting
+    ).toBe(false)
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

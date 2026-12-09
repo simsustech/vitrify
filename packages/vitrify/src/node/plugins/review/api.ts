@@ -46,6 +46,8 @@ export interface ReviewNote {
 
 export interface ReviewQuestion {
   id: string
+  /** The journal event this question was created by — what `POST /retract` names. */
+  rev?: number
   round: number
   status: string
   question: string
@@ -236,6 +238,7 @@ export function createReviewApi({
     if (event.type === 'question') {
       questions.push({
         id: event.id,
+        rev: event.rev,
         round,
         status: 'open',
         question: event.question,
@@ -319,16 +322,23 @@ export function createReviewApi({
         (reply) => reply.rev === undefined || !retracted.has(reply.rev)
       )
     }))
+    // A question has the same tombstone as a note: a retracted one keeps its place in the journal
+    // and loses its place in the round — which is what stops it blocking a page's verdict forever.
+    const visibleQuestions = questions.map((question) =>
+      question.rev !== undefined && retracted.has(question.rev)
+        ? { ...question, status: 'withdrawn' }
+        : question
+    )
     return {
       rev,
       round,
       title,
       journal: journalPath,
       notes: visible,
-      questions,
+      questions: visibleQuestions,
       done,
       decision,
-      waiting: questions.some((q) => q.status === 'open'),
+      waiting: visibleQuestions.some((q) => q.status === 'open'),
       open: visible.filter(
         (n) => !['addressed', 'withdrawn'].includes(n.status)
       ).length,
@@ -618,8 +628,14 @@ export function createReviewApi({
           if (!Number.isFinite(target) && body.noteId) {
             target = notes.find((n) => n.id === body.noteId)?.rev ?? NaN
           }
+          if (!Number.isFinite(target) && body.questionId) {
+            target = questions.find((q) => q.id === body.questionId)?.rev ?? NaN
+          }
           if (!Number.isFinite(target) || target < 1)
-            return fail(400, 'retract needs a rev, or a noteId created by one')
+            return fail(
+              400,
+              'retract needs a rev, or a noteId/questionId created by one'
+            )
           if (retracted.has(target))
             return json(res, 200, {
               ok: true,
