@@ -7,9 +7,23 @@
     <!--preload-links-->
   </head>
 
-  <body>
+  <!-- `data-server-rendered` is not decoration: with SSR+PWA, Quasar's `isRuntimeSsrPreHydration`
+       is `'serverRendered' in document.body.dataset`, and that decides whether `Screen` may measure
+       the window before Vue has hydrated the tree. Nothing set it, so `Screen` measured inside
+       `install()` — one turn *before* hydration — and every component branching on `$q.screen`
+       (QDrawer's docked/overlay choice, the bar's title breakpoint, QLayout's inline `min-height`)
+       rendered a tree the server could not have produced. It has to be in the served document:
+       a module in the client entry runs after the imports it needs have already evaluated. -->
+  <body data-server-rendered="true">
     <!-- Do not add whitespace or newlines to #app, this will cause hydration errors -->
     <div id="app"><!--app-html--></div>
+    <!-- Quasar's Meta plugin, on a server-rendered client, removes this element and reconciles
+         its tags against `window.__Q_META__`. Quasar CLI's own SSR template carries it; without it
+         the install throws `Cannot read properties of null (reading 'remove')` and the client app
+         never mounts at all (measured: `#app.__vue_app__` absent, `$q.screen` never measured). -->
+    <script id="qmeta-init">
+      window.__Q_META__ = window.__Q_META__ || { html: {}, head: {}, body: {} }
+    </script>
     <!--dev-ssr-css-->
     <!--entry-script-->
     <!--initial-state-->
