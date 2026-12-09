@@ -76,6 +76,11 @@ The paths: `GET /state`; `GET /notes?since=&wait=` (a held request that answers 
 `/decision`, `/round`, `/diag`; plus `GET /diag` (the page's error tail) and `GET /review/health`.
 Everything else falls through to Vite — the app owns its own routes.
 
+`GET /notes?since=&wait=` answers with the notes after `since` **and** `kinds` — the kinds of journal
+event that woke it (`note`, `reply`, `question`, `answer`, `done`, `decision`, `round`, `retract`).
+`timedOut` and an empty `kinds` are the reviewer being quiet; `kinds: ["decision"]` with no notes is
+an approval, which a request carrying only `notes` could not say.
+
 `/annotate` is the agent's own annotation: the plugin drives the app's Playwright (resolved from the
 app root — an e2e stack already has a browser; vitrify ships none), signs in with the app's own flow,
 anchors the element with the fingerprint the console uses (`helpers/review-anchor.ts`), crops it, and
