@@ -1,5 +1,138 @@
 # vitrify
 
+## 0.34.0
+
+### Minor Changes
+
+- 80c7d3e: Refresh every dependency to its current release, majors included.
+
+  Five majors were taken and read for consumer impact; none needed a code change
+  in this repository:
+
+  - `@fastify/static` 10 → 11 defaults `dotfiles` to `'ignore'`. Vitrify registers
+    it with `wildcard: false`, and in both v10 and v11 that mode enumerates routes
+    with `dot: false`, so dotfiles were already 404 — measured against both
+    versions before accepting the bump.
+  - `fastify-plugin` 5 → 6, `glob` 14 → 15 (declared, not imported), and
+    `@inquirer/prompts` 8 → 9 (Node 20 dropped; the `input`/`rawlist` calls are
+    unchanged).
+  - `@pinia/colada` 1 → 2 moves global query options under `queryOptions`;
+    vitrify installs the plugin with no options and uses `serializeQueryCache` /
+    `hydrateQueryCache`, whose signatures are unchanged in v2.
+
+  Consumer-visible: `vitrify`'s peer ranges for `@fastify/static` (`^11.0.0`) and
+  `@pinia/colada` (`^2.0.1`) move with the majors, so an app on the previous
+  versions has to follow.
+
+  `@pinia/colada` stays at `2.0.1`: `2.0.2` was published today and
+  `pnpm-workspace.yaml`'s `minimumReleaseAge: 1440` refuses it.
+
+- 7383ddd: feat(review): retract, a held notes request, in-app annotate, and liveness by port
+
+  The review loop no longer needs anything outside the plugin:
+
+  - `POST /annotate` drives the app's own Playwright (resolved from the app root, imported lazily),
+    signs in with the app's own flow, anchors the element with the fingerprint the console uses
+    (`vitrify/review-anchor`) and writes the note with its crop;
+  - `GET /notes?since=&wait=` holds a request until a note lands (60 s cap, `timedOut` says which);
+  - `POST /retract {rev}` withdraws an event by tombstone; `state()` reports `retracted` and marks the
+    note `withdrawn`, so nothing is rewritten out of the journal;
+  - a session record is settled by the port and the pid `/review/health` reports: a record left by a
+    killed server is replaced, a stopped pid with a free port is not "live", and a journal another
+    server really owns answers 409 instead of throwing inside `configureServer`.
+
+- d24355f: feat(review): a ReviewPlugin that makes a dev server the review server
+
+  Adds `ReviewPlugin` to `vitrify/plugins`. In dev it mounts the review loop's
+  API (notes, questions, answers, rounds, decisions, diag) on the app's own
+  origin, so the review console adopts the page the reviewer already has open
+  and the agent's edits hot-reload under their cursor. The page's own errors
+  flow to the journal over Vite's HMR websocket (fetch fallback), the session
+  record is written for the agent's tooling, and nothing ships in a build.
+
+  Three changes in the dev server are part of making that possible:
+
+  - vitrify plugins now receive `command` and `mode`, so a dev-only plugin can
+    tell when it is in dev instead of silently returning nothing on every run.
+  - an app may set `server.hmr`, so a dev server that must serve one origin can
+    carry the socket on its main port.
+  - `-m fastify` mounts Vite's middleware chain on the server that listens, so
+    routes a plugin registers with `configureServer` are reachable there too.
+
+### Patch Changes
+
+- 5ac6eb8: fix(dev): keep the HMR socket on the page's own origin
+
+  A browser stores a certificate exception per origin (host:port), not per host. The dev server put
+  HMR on its own port 24678, which serves the same self-signed certificate as the app but counts as a
+  different origin — so under HTTPS the socket was refused until that port was opened by hand, and
+  HMR looked broken until you visited it. Under `-m fastify` two servers also raced for that port.
+
+  - one pure `planWebSocket` decision replaces the socket arrangement scattered across the resolved
+    config and a second derivation inside `createServer`; the duplicate is what kept re-opening the
+    side port after the resolved config had stopped asking for it
+  - HTTPS without an inherited server rides the main HTTP server (`ws` + `clientPort`), so the
+    exception for the page covers the socket
+  - `-m fastify` passes `ws.server` from the renderer; the shape's own server opens no socket
+  - plain HTTP is unchanged: the side port stays, where a second origin costs nothing
+
+- 2bfcd53: fix(fastify): stop the SSR plugin encapsulating, so its middleware chain sees POST
+
+  Registering the plugin opened an encapsulated fastify context, and `@fastify/middie`'s single
+  `onRequest` hook lived inside it. Scoped, that hook runs only for routes in the same scope — the
+  plugin registers one, `GET <base>/*` — so a Vite middleware chain answered every GET and no POST:
+  each `POST` matched no route, fastify answered 404 before the chain was consulted. A `ReviewPlugin`
+  mounted this way could read `GET /state` and could not accept a single `POST /note`.
+
+  Wrapping in `fastify-plugin` skips encapsulation, so the hook lands on the app instance, where it does
+  run for unmatched routes (measured). The plugin's GET route and behaviour are unchanged.
+
+- eb3ec3a: Quasar's post-hydration hand-over now waits for the paint that hydrates, and the `RootComponent`'s hook dispatch no longer delays it.
+
+  `Screen` holds the server's placeholder (`xs`, 0x0) until `$q.onSSRHydrated()` runs, and `QLayout` binds
+  `min-height` from `$q.screen.height` as an inline style. Firing the hand-over in the app wrapper's
+  `onMounted` let `Screen` measure the window before Vue finished the render that hydrates, so the
+  client's `min-height` disagreed with the document and — because a mismatch is check-only — the DOM kept
+  the server's `0px` for the life of the page.
+
+  Two changes:
+  - `RootComponent` dispatched `hooks.onAppMounted` with `await` inside a loop, so every sibling hook —
+    the hand-over among them — waited a microtask turn behind the others. It now calls them together and
+    awaits the set.
+  - The hand-over itself is scheduled one animation frame on, so it lands after the paint that hydrates.
+
+  `manualPostHydrationTrigger` keeps Quasar CLI's meaning exactly: `true` means the app calls
+  `$q.onSSRHydrated()` itself (from, say, a Suspense boundary's `@resolve`) and vitrify does not; the
+  default `false` lets vitrify fire it.
+
+  Measured on an SSR consumer app: `/` 0 warnings at 1440 and 390 with `min-height` written as the real
+  viewport height, five consecutive loads clean.
+
+- 5973ad2: The SSR template now carries the two facts Quasar reads from the served document.
+
+  `data-server-rendered` decides `isRuntimeSsrPreHydration` (SSR + PWA), and that decides whether
+  `Screen` may measure the window before Vue has hydrated. Unset, `Screen` measured inside `install()`
+  and every `$q.screen`-dependent render disagreed with the document the server sent — `QDrawer`
+  hydrated as `aside` over nothing, the bar's title breakpoint flipped, `QLayout`'s `min-height` stuck.
+  It must be in the document: module imports evaluate before the client entry's own statements.
+
+  `#qmeta-init` is the element Quasar's `Meta` plugin removes on a pre-hydrating client; without it
+  the install throws and the plugin chain aborts, so the app never mounts.
+
+- cb12901: Quasar's SSR metadata reaches the served document. `install-quasar` writes `ssrContext._meta`
+  (`bodyAttrs: 'data-server-rendered'`, and the `headTags`/`bodyTags` Quasar's Meta plugin appends — the
+  `#qmeta-init` script among them), and this plugin already interpolated it into the HTML. What it
+  never got was a _server_ to write it: Quasar's modules were listed in `optimizeDeps.include`, so they
+  were prebundled once for the client, and the SSR runner evaluated that client-flavoured copy with
+  `__QUASAR_SSR_SERVER__` false. The server then skipped its own SSR branch, `_meta` stayed empty, and
+  every SSR page was served without `data-server-rendered` — which is the fact Quasar's client half
+  reads (`isRuntimeSsrPreHydration`) to decide whether `Screen` may measure the window before Vue
+  hydrated. Measured consequence: `QDrawer` hydrated as `aside` over nothing, the bar's title
+  breakpoint flipped, `QLayout`'s `min-height` stuck at 0px.
+
+  The modules are `exclude`d now, so each environment processes them with its own constants
+  (`ssr.noExternal` already covered the SSR side).
+
 ## 0.33.0
 
 ### Minor Changes
