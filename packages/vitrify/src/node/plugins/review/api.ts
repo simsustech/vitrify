@@ -161,6 +161,13 @@ export function createReviewApi({
   /** Event revs a later `retract` named: kept as a tombstone, never rewritten out of the journal
    *  (a journal that edits itself is not evidence). `state()` hides what they covered. */
   const retracted = new Set<number>()
+  /**
+   * What the last events were, by rev. `/notes` answers with notes, but a held request is woken by
+   * *any* append — a verdict, an answer, a reply — and a caller that only reads `notes` cannot tell
+   * "the reviewer was quiet" from "the reviewer approved with no new note". Bounded, and pruned on
+   * append, because this is a wake-up index, not a second journal.
+   */
+  const recentEvents: { rev: number; type: string }[] = []
 
   /** Replay the journal, so a restart keeps the round exactly as the reviewer left it. */
   function replay() {
@@ -179,6 +186,11 @@ export function createReviewApi({
 
   function apply(event: any) {
     rev = Math.max(rev, Number(event.rev) || 0)
+    if (Number.isFinite(Number(event.rev)) && typeof event.type === 'string') {
+      recentEvents.push({ rev: Number(event.rev), type: event.type })
+      if (recentEvents.length > 500)
+        recentEvents.splice(0, recentEvents.length - 500)
+    }
     if (event.type === 'round') {
       round = event.round
       done = null
@@ -430,6 +442,16 @@ export function createReviewApi({
           rev,
           round,
           timedOut,
+          // `kinds` is why a caller can be precise: `decision` with no note is an approval, `answer`
+          // is the reviewer replying to a question, `note` is the usual case. Without it a held
+          // request that returned `notes: []` looked exactly like silence.
+          kinds: timedOut
+            ? []
+            : [
+                ...new Set(
+                  recentEvents.filter((e) => e.rev > since).map((e) => e.type)
+                )
+              ],
           notes: state().notes.filter((n) => (n.rev ?? 0) > since)
         })
       const ready = notes.some((n) => (n.rev ?? 0) > since)

@@ -485,3 +485,69 @@ test('a record settles to stale, unless the pid that answers is the pid it names
   // A health answer with no pid (an older build) cannot prove a second writer, so it is not one.
   expect(sessionVerdict({ pid: 1 }, { reachable: true })).toBe('stale')
 })
+
+/**
+ * A held request must say *what* woke it. A verdict or an answer arrives with no note attached, and
+ * a response carrying only `notes: []` is indistinguishable from the reviewer being quiet — which is
+ * how an approval could sit unnoticed until the agent asked again.
+ */
+test('GET /notes reports the kind of event that woke it, not just notes', async () => {
+  const dir = await freshJournal('kinds')
+  const api = createReviewApi({ root: dir, title: 'Kinds' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  const post = (path: string, body: unknown) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((r) => r.json())
+  try {
+    // A verdict, with no note: the case `notes` alone could not express.
+    const waiting = fetch(`${base}/notes?since=0&wait=5000`).then((r) =>
+      r.json()
+    )
+    await new Promise((r) => setTimeout(r, 150))
+    const decided = await post('/decision', {
+      value: 'approve',
+      page: '/employee/agenda',
+      message: 'good'
+    })
+    const answered = await waiting
+    expect(answered.timedOut).toBe(false)
+    expect(answered.kinds).toEqual(['decision'])
+    expect(answered.notes).toEqual([])
+    expect(decided.ok).toBe(true)
+
+    // An answer to the agent's own question is another kind, and it still carries no note.
+    const asked = await post('/question', {
+      question: 'Keep the fixture?',
+      options: [{ label: 'Keep' }, { label: 'Drop' }],
+      page: '/x'
+    })
+    // Register the wait *after* the question, so the only event it can be woken by is the answer.
+    const askedRev = (await (await fetch(`${base}/state`)).json()).rev
+    const waiting2 = fetch(`${base}/notes?since=${askedRev}&wait=5000`).then(
+      (r) => r.json()
+    )
+    await new Promise((r) => setTimeout(r, 150))
+    await post('/answer', {
+      questionId: asked.id,
+      choice: ['Keep'],
+      comment: ''
+    })
+    const answeredAgain = await waiting2
+    expect(answeredAgain.kinds).toEqual(['answer'])
+
+    // Silence is still silence: `timedOut` and no kinds.
+    const quiet = await (
+      await fetch(`${base}/notes?since=${answeredAgain.rev}&wait=300`)
+    ).json()
+    expect(quiet.timedOut).toBe(true)
+    expect(quiet.kinds).toEqual([])
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
