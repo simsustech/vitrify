@@ -65,15 +65,22 @@ identity.
 
 | Does                                                                  | Does not                                           |
 | --------------------------------------------------------------------- | -------------------------------------------------- |
-| Answers the review API's ten paths on the app's own origin            | Serve, proxy or touch the app itself               |
+| Answers the review API's paths on the app's own origin                | Serve, proxy or touch the app itself               |
 | Writes the journal (`journal.jsonl`, `shots/`, `diag.jsonl`) in `dir` | Terminate TLS or change the app's certs            |
 | Writes `dir/session.json` (pid, port, url) when it listens            | Register itself in the harness's session registry  |
 | Injects a dev-only capture module for the page's errors               | Paint anything into the page, or prevent any click |
 | Ships nothing in a build (`apply: 'serve'`, `command !== 'dev'`)      | Exist in `vite build` output at all                |
 
-The paths: `GET /state`; `POST /note`, `/handle`, `/reply`, `/question`, `/answer`, `/done`,
+The paths: `GET /state`; `GET /notes?since=&wait=` (a held request that answers when a note lands);
+`POST /note`, `/annotate`, `/handle`, `/reply`, `/retract`, `/question`, `/answer`, `/done`,
 `/decision`, `/round`, `/diag`; plus `GET /diag` (the page's error tail) and `GET /review/health`.
 Everything else falls through to Vite — the app owns its own routes.
+
+`/annotate` is the agent's own annotation: the plugin drives the app's Playwright (resolved from the
+app root — an e2e stack already has a browser; vitrify ships none), signs in with the app's own flow,
+anchors the element with the fingerprint the console uses (`helpers/review-anchor.ts`), crops it, and
+writes the note. `POST /retract` withdraws an event by rev — a journal is evidence, so the tombstone
+is an event too and `state()` hides what it covered.
 
 `/review/health` is deliberately **not** `/health`: apps very often own that name themselves (a
 platform probe, `registerHealthRoutes`), and where they do the app's route answers first and the
@@ -82,22 +89,64 @@ may be unwritable.
 
 ## The agent's side
 
-The plugin leaves the journal where the harness's CLI already looks, so the tools work with a single
-extra argument — **the journal dir as `task`**:
+The plugin leaves the journal where the harness's tools look, so a session is named by **the journal
+dir**, and the port comes from that dir's `session.json` — never typed:
 
+```sh
+dir=.review/default; port=$(node -p "require('./$dir/session.json').port")
+curl -s "http://localhost:$port/state"
+curl -s "http://localhost:$port/notes?since=0&wait=60000"        # the reviewer's next note
+curl -s -X POST "http://localhost:$port/annotate" -H 'content-type: application/json' \
+  -d '{"page":"/employee/kennellayout","locator":"#kennel1","signIn":{"email":"…","password":"…"},"comment":"…"}'
+curl -s -X POST "http://localhost:$port/retract" -H 'content-type: application/json' \
+  -d '{"rev":41,"reason":"typed on the wrong page"}'
 ```
-review_notes({ task: "/abs/path/to/app/.review/default" })
-review_ask({ ... })
-```
 
-and from a shell, with whatever client speaks this API.
-
-The CLI reads the port from that dir's `session.json`; never pass `--port` unless the file is
-stale. Reply to a note with `reply --id n01 --message "what you did" --status addressed`, so the
+Reply to a note with `{"noteId":"n01","message":"what you did","status":"addressed"}`, so the
 reviewer's console shows the answer on the note rather than an empty thread.
 
 Do **not** use `review_open` for a dev-server review: `review_open` starts a second review server
 beside the app, and two servers on one journal is the failure this plugin exists to avoid.
+
+## One journal, one writer — and how that is decided
+
+`session.json` is written when the dev server listens (pid, port, url). On the next start the plugin
+reads it and asks two questions: **does the recorded port answer**, and **is the pid that answers the
+one the record names** (`/review/health` reports its own pid). A record left by a killed server names
+a dead pid and a port this server has just bound — the answer is this process, not a stranger — so
+the file is replaced and the API serves normally. A pid that answers while its port does not
+(`SIGSTOP`, a zombie, a recycled pid) is the opposite trap: `process.kill(pid, 0)` says "alive" for
+all three, which is why it is not the test. When a _different_ live server really owns the journal, the
+API answers **409** with its pid and port, and the app keeps serving — a refusal to mount, never a
+throw inside `configureServer`.
+
+`POST /retract {rev}` withdraws an event by tombstone. Nothing is rewritten out of the journal: the
+replay keeps the withdrawal after a restart, and `state()` reports `retracted` and marks the note
+`withdrawn`.
+
+## `POST /annotate` and the app's sign-in
+
+The route drives the app's own Playwright (resolved from the app root — an app's e2e stack already
+has a browser; vitrify ships none) and anchors the element with the fingerprint the console uses
+(`helpers/review-anchor.ts`). Playwright is imported lazily, so a dev server that never annotates
+never loads it.
+
+Sign-in is **app-shaped**, because an app that authenticates with a bearer token has nothing in a
+cookie jar to replay:
+
+```json
+{
+  "page": "/employee/kennellayout/2026-12-05",
+  "locator": "#kennel1",
+  "comment": "the chip spills out of its cell",
+  "signIn": { "email": "…", "password": "…" }
+}
+```
+
+`signIn` takes `url`, `login`, `emailField`, `passwordField`, `submit` and `after` when the app's
+login page is not the default shape. An `authState` path still works for cookie-based apps; a
+sessionStorage/bearer app needs `signIn`, in the tab that will be read — sessionStorage does not
+travel to a second tab.
 
 ## The page's errors: the direction that used to be missing
 
@@ -145,9 +194,9 @@ edits to the reviewer; now the reviewer's page failures reach the agent next to 
 | File                               | What it is                                                                                                             |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `index.ts`                         | `reviewVitePlugin` (the raw Vite plugin) and `ReviewPlugin` (vitrify's shape, dev-only); capture module; session write |
-| `api.ts`                           | The API itself: journal replay, the ten routes, `GET /diag`, the diag writer                                           |
+| `api.ts`                           | The API itself: journal replay, the routes, `GET /diag`, the diag writer                                               |
 | `../../test/review-plugin.test.ts` | The whole claim against a real Vite dev server, including a real websocket client                                      |
 
-The API in `api.ts` replaced an earlier implementation of the same ten paths. The client on the
+The API in `api.ts` replaced an earlier implementation of the same paths. The client on the
 other end pins its side against these scenarios, so the two cannot drift silently: if you change a
 route or a payload here, the client's parity suite is what tells you.

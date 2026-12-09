@@ -47,6 +47,10 @@
       "import": "./dist/bin/prerender.js"
     },
     "./helpers/*": "./dist/helpers/*.js",
+    "./review-anchor": {
+      "types": "./dist/types/helpers/review-anchor.d.ts",
+      "import": "./dist/helpers/review-anchor.js"
+    },
     "./client": {
       "types": "./client.d.ts"
     },

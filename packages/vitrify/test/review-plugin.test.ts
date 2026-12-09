@@ -10,9 +10,13 @@ import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, test } from 'vitest'
+import { createServer as createHttpServer } from 'node:http'
 import { createServer as createViteServer } from 'vite'
 import { createReviewApi } from '../src/node/plugins/review/api.js'
-import { reviewVitePlugin } from '../src/node/plugins/review/index.js'
+import {
+  reviewVitePlugin,
+  sessionVerdict
+} from '../src/node/plugins/review/index.js'
 
 /**
  * The review plugin's whole claim is that a dev server can BE the review server: the API answers
@@ -214,4 +218,270 @@ test('GET /review/health reports a journal it cannot write, instead of a healthy
     await chmod(readOnly, 0o755)
     rmSync(readOnly, { recursive: true, force: true })
   }
+})
+
+/**
+ * A session record names a process, and a process is not a listener. The record this machine left
+ * behind named pid 2993500: alive (SIGSTOP-able, `kill -0` answers 0), holding no socket, port free
+ * — and the plugin threw from `configureServer`, so `vitrify dev` exited 1 and the only way out was
+ * `kill -9`. These two tests are the two halves of that: a dead record starts, a live one refuses
+ * the API and leaves the app running.
+ */
+const freshJournal = (name: string) =>
+  mkdtemp(join(tmpdir(), `vitrify-review-${name}-`))
+
+test('a record whose port is dead starts the server and is replaced, not thrown over', async () => {
+  const dir = await freshJournal('stale')
+  // Port 1 is never bound; the pid is not this process and not necessarily alive either — which is
+  // the point: neither fact decides, the port does.
+  await writeFile(
+    join(dir, 'session.json'),
+    JSON.stringify({ pid: 2993500, port: 1, url: 'http://localhost:1' })
+  )
+  const app = await createViteServer({
+    configFile: false,
+    root: appDir,
+    logLevel: 'error',
+    server: { port: 0, host: '127.0.0.1' },
+    plugins: [reviewVitePlugin({ dir, title: 'Stale' })]
+  })
+  try {
+    await app.listen()
+    const port = (app.httpServer!.address() as any).port
+    const state = await (await fetch(`http://127.0.0.1:${port}/state`)).json()
+    expect(state.title).toBe('Stale')
+    // The record is settled by a port probe (400 ms at most), which is asynchronous by nature.
+    await new Promise((r) => setTimeout(r, 600))
+    const session = JSON.parse(
+      await readFile(join(dir, 'session.json'), 'utf8')
+    )
+    expect(session.pid).toBe(process.pid)
+    expect(session.port).toBe(port)
+  } finally {
+    await app.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a journal another live server carries answers 409, and the app still serves', async () => {
+  const dir = await freshJournal('foreign')
+  // A stand-in for the other dev server: it answers `/review/health`, so it is a listener, not a pid.
+  const other = createHttpServer((req, res) => {
+    if (req.url === '/review/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      // pid 1 is alive on every host and is not this process: a real foreign writer.
+      res.end('{"ok":true,"pid":1}')
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise<void>((r) => other.listen(0, '127.0.0.1', () => r()))
+  const otherPort = (other.address() as any).port
+  await writeFile(
+    join(dir, 'session.json'),
+    JSON.stringify({
+      pid: 1,
+      port: otherPort,
+      url: `http://localhost:${otherPort}`
+    })
+  )
+  const app = await createViteServer({
+    configFile: false,
+    root: appDir,
+    logLevel: 'error',
+    server: { port: 0, host: '127.0.0.1' },
+    plugins: [reviewVitePlugin({ dir, title: 'Second' })]
+  })
+  try {
+    await app.listen()
+    const port = (app.httpServer!.address() as any).port
+    // The app is untouched — that is the half a throw used to destroy.
+    const html = await (await fetch(`http://127.0.0.1:${port}/`)).text()
+    expect(html).toContain('the app wins')
+    // Give the probe (400 ms at most) time to settle before asserting the refusal.
+    await new Promise((r) => setTimeout(r, 600))
+    const refused = await fetch(`http://127.0.0.1:${port}/state`)
+    expect(refused.status).toBe(409)
+    const body = await refused.json()
+    expect(body.ok).toBe(false)
+    expect(body.error).toContain('live elsewhere')
+    // And the other server's record is intact: this mount did not overwrite a live review.
+    const session = JSON.parse(
+      await readFile(join(dir, 'session.json'), 'utf8')
+    )
+    expect(session.port).toBe(otherPort)
+  } finally {
+    await app.close()
+    await new Promise<void>((r) => other.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * A journal is evidence: nothing is rewritten out of it. A stray reply (an agent's "test") or a
+ * note typed on the wrong page is withdrawn by a tombstone the state machine honours — the only
+ * repair that does not edit history.
+ */
+test('POST /retract withdraws a reply and a note, and replay keeps the withdrawal', async () => {
+  const dir = await freshJournal('retract')
+  const api = createReviewApi({ root: dir, title: 'Retract' })
+  // The handler is the mount: answering over a real http server is the same path the plugin's
+  // middleware takes, so a test here cannot pass on a stub.
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  const post = async (path: string, body: unknown) =>
+    (
+      await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+    ).json()
+  try {
+    const note = await post('/note', {
+      comment: 'The board has no pet in a kennel',
+      page: '/employee/kennellayout'
+    })
+    const reply = await post('/reply', {
+      noteId: note.id,
+      status: 'addressed',
+      message: 'test'
+    })
+    // Withdraw the stray reply: the note goes back to what it was, unaddressed, with no reply.
+    await post('/retract', { rev: reply.rev, reason: 'stray reply' })
+    let state = api.state()
+    expect(state.retracted).toContain(reply.rev)
+    expect(state.notes[0].replies).toEqual([])
+    // Withdraw the note itself: still in the journal, out of the round's open count.
+    const retractNote = await post('/retract', {
+      noteId: note.id,
+      reason: 'wrong page'
+    })
+    state = api.state()
+    expect(state.retracted).toContain(retractNote.retracted)
+    expect(state.notes[0].status).toBe('withdrawn')
+    expect(state.open).toBe(0)
+    // Replay (a restart) must land on the same round: the tombstones are journal events too.
+    const replayed = createReviewApi({ root: dir, title: 'Retract' })
+    expect(replayed.state().notes[0].status).toBe('withdrawn')
+    expect(replayed.state().open).toBe(0)
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * The console's contract, pinned with the body it really sends. `anchor` is built in the browser
+ * (`bex/src/content/anchor.ts`) and read back by the journal and the console; a field renamed here
+ * is a note the reviewer can no longer see highlighted on their page.
+ */
+test('a console-shaped note body lands and comes back with the same anchor', async () => {
+  const dir = await freshJournal('console')
+  const api = createReviewApi({ root: dir, title: 'Console' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  // Copied from a real round-5 journal entry (note n21, petboarding), field for field.
+  const anchor = {
+    path: 'body > div:nth-of-type(1) > div > div:nth-of-type(3) > main > section:nth-of-type(2) > div > div:nth-of-type(2) > div:nth-of-type(1)',
+    box: { x: 260, y: 404, w: 167, h: 66 },
+    text: 'div · 1name3 las…',
+    viewportBox: { x: 260, y: 404, w: 167, h: 66 },
+    parentBox: { x: 260, y: 377, w: 888, h: 121 },
+    page: '/employee/kennellayout/2026-12-05',
+    origin: 'https://localhost:3100',
+    viewport: { width: 1440, height: 757 },
+    dpr: 1
+  }
+  try {
+    const posted = await (
+      await fetch(`${base}/note`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          comment: 'An occupied kennel chip spills out of its cell',
+          page: anchor.page,
+          origin: anchor.origin,
+          anchor,
+          viewport: anchor.viewport,
+          shot: null
+        })
+      })
+    ).json()
+    expect(posted.ok).toBe(true)
+    const state = api.state()
+    expect(state.notes[0].anchor).toEqual(anchor)
+    expect(state.notes[0].origin).toBe(anchor.origin)
+    expect(state.notes[0].page).toBe(anchor.page)
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * The agent's half of the loop used to poll: a CLI loop that asked `/state` on a timer, and a round
+ * that stood still until the next ask. `GET /notes?since=&wait=` is that ask, held open until a
+ * note lands — the reviewer annotates and the waiting request answers, with no polling between.
+ */
+test('GET /notes holds the request until a note lands, then answers with it', async () => {
+  const dir = await freshJournal('notes')
+  const api = createReviewApi({ root: dir, title: 'Notes' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  try {
+    const waiting = fetch(`${base}/notes?since=0&wait=5000`).then((r) =>
+      r.json()
+    )
+    // Arrive after the long-poll is parked: the case the polling loop could not express.
+    await new Promise((r) => setTimeout(r, 150))
+    await fetch(`${base}/note`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ comment: 'a note arrives', page: '/x' })
+    })
+    const answered = await waiting
+    expect(answered.timedOut).toBe(false)
+    expect(answered.notes).toHaveLength(1)
+    expect(answered.notes[0].comment).toBe('a note arrives')
+
+    // Nothing new to say is said on time, not by hanging: an agent's loop must be able to tell
+    // "the reviewer was quiet" from "the request died".
+    const quiet = await (
+      await fetch(`${base}/notes?since=${answered.rev}&wait=300`)
+    ).json()
+    expect(quiet.timedOut).toBe(true)
+    expect(quiet.notes).toEqual([])
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * The restart that used to read as a foreign review: the record names the process that just exited
+ * and the port this dev server has now bound. Probing "does something answer" would say yes —
+ * because it is us. The pid in `/review/health` is what settles it, and the decision is pure so it
+ * can be asserted for the two-process case without spawning one.
+ */
+test('a record settles to stale, unless the pid that answers is the pid it names', () => {
+  // This process wrote it: nothing to decide.
+  expect(
+    sessionVerdict({ pid: process.pid }, { reachable: true, pid: process.pid })
+  ).toBe('free')
+  // A record from a killed server, on a port something now answers (us, after the restart).
+  expect(
+    sessionVerdict({ pid: 2993500 }, { reachable: true, pid: process.pid })
+  ).toBe('stale')
+  // Nobody listening: yesterday's record.
+  expect(sessionVerdict({ pid: 2993500 }, { reachable: false })).toBe('stale')
+  // The pid the record names is the one answering: a second writer, and the API must refuse.
+  expect(sessionVerdict({ pid: 1 }, { reachable: true, pid: 1 })).toBe(
+    'live-elsewhere'
+  )
+  // A health answer with no pid (an older build) cannot prove a second writer, so it is not one.
+  expect(sessionVerdict({ pid: 1 }, { reachable: true })).toBe('stale')
 })

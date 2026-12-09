@@ -24,10 +24,14 @@ import { join } from 'node:path'
  * change here that is not mirrored there breaks a review session rather than a build.
  */
 
-/** A note is open until the agent addresses it; `done` is the reviewer saying the round is finished. */
-const NOTE_STATES = ['open', 'handling', 'addressed']
+/** A note is open until the agent addresses it; `done` is the reviewer saying the round is finished.
+ *  `withdrawn` is a note the reviewer (or the agent, by way of a correction) named as no longer
+ *  standing: the journal keeps it, the round does not count it as work left. */
+const NOTE_STATES = ['open', 'handling', 'addressed', 'withdrawn']
 export interface ReviewNote {
   id: string
+  /** The journal event this note was created by — what `POST /retract` names. */
+  rev?: number
   round: number
   status: string
   comment: string
@@ -37,7 +41,7 @@ export interface ReviewNote {
   viewport: unknown
   shot: string | null
   at: string
-  replies?: { message: string; at: string }[]
+  replies?: { message: string; at: string; rev?: number }[]
 }
 
 export interface ReviewQuestion {
@@ -72,6 +76,8 @@ export interface ReviewState {
   waiting: boolean
   open: number
   handling: number
+  /** Event revs withdrawn by `POST /retract`; `notes` already reflects them. */
+  retracted: number[]
 }
 
 export interface ReviewApi {
@@ -97,7 +103,8 @@ export function createReviewApi({
   root,
   title = 'Review',
   journalName = 'journal.jsonl',
-  port = () => null
+  port = () => null,
+  annotate
 }: {
   root: string
   title?: string
@@ -108,6 +115,17 @@ export function createReviewApi({
    * here would be a stale guess for every server that binds a free port.
    */
   port?: () => number | null
+  /**
+   * The browser half, injected: `POST /annotate` needs a real browser and the app's own origin,
+   * and this module is deliberately dependency-free so a dev server can mount it bare. When the
+   * mount has no browser it leaves this undefined and the route answers 501 with what to install.
+   */
+  annotate?: (body: any) => Promise<{
+    anchor: unknown
+    shot: string | null
+    pageShot: string | null
+    errors: string[]
+  }>
 }): ReviewApi {
   const journalPath = join(root, journalName)
   const shotsDir = join(root, 'shots')
@@ -140,6 +158,9 @@ export function createReviewApi({
   let decision: ReviewState['decision'] = null
   const notes: ReviewNote[] = []
   const questions: ReviewQuestion[] = []
+  /** Event revs a later `retract` named: kept as a tombstone, never rewritten out of the journal
+   *  (a journal that edits itself is not evidence). `state()` hides what they covered. */
+  const retracted = new Set<number>()
 
   /** Replay the journal, so a restart keeps the round exactly as the reviewer left it. */
   function replay() {
@@ -167,6 +188,7 @@ export function createReviewApi({
     if (event.type === 'note') {
       notes.push({
         id: event.id,
+        rev: event.rev,
         round,
         status: 'open',
         comment: event.comment,
@@ -189,9 +211,14 @@ export function createReviewApi({
       if (!note) return
       note.replies = [
         ...(note.replies ?? []),
-        { message: event.message, at: event.at }
+        { message: event.message, at: event.at, rev: event.rev }
       ]
       if (NOTE_STATES.includes(event.status)) note.status = event.status
+      return
+    }
+    if (event.type === 'retract') {
+      const target = Number(event.target)
+      if (Number.isFinite(target)) retracted.add(target)
       return
     }
     if (event.type === 'question') {
@@ -239,12 +266,20 @@ export function createReviewApi({
   }
 
   replay()
+  /**
+   * Who is waiting on a note. A `GET /notes?since=&wait=` holds its response until something lands;
+   * this is what wakes it. Without it the agent has to poll, and a polling loop is a question
+   * nobody answers: the reviewer annotates and nothing moves until the agent asks again.
+   */
+  const noteWaiters = new Set<() => void>()
 
   function append(event: any) {
     rev += 1
     const stamped = { rev, ...event, at: event.at ?? new Date().toISOString() }
     appendFileSync(journalPath, `${JSON.stringify(stamped)}\n`)
     apply(stamped)
+    for (const wake of noteWaiters) wake()
+    noteWaiters.clear()
     return stamped
   }
 
@@ -260,18 +295,33 @@ export function createReviewApi({
 
   /** What the console and the agent both read: the round as it stands, journal path included. */
   function state(): ReviewState {
+    // A retracted note keeps its place in the journal and loses its place in the round: `withdrawn`
+    // is not work left, and a retracted reply is not an answer the reader should still weigh.
+    const visible = notes.map((note) => ({
+      ...note,
+      status:
+        note.rev !== undefined && retracted.has(note.rev)
+          ? 'withdrawn'
+          : note.status,
+      replies: (note.replies ?? []).filter(
+        (reply) => reply.rev === undefined || !retracted.has(reply.rev)
+      )
+    }))
     return {
       rev,
       round,
       title,
       journal: journalPath,
-      notes,
+      notes: visible,
       questions,
       done,
       decision,
       waiting: questions.some((q) => q.status === 'open'),
-      open: notes.filter((n) => n.status !== 'addressed').length,
-      handling: notes.filter((n) => n.status === 'handling').length
+      open: visible.filter(
+        (n) => !['addressed', 'withdrawn'].includes(n.status)
+      ).length,
+      handling: visible.filter((n) => n.status === 'handling').length,
+      retracted: [...retracted].sort((a, b) => a - b)
     }
   }
 
@@ -364,6 +414,95 @@ export function createReviewApi({
 
     if (route === 'GET /state') return json(res, 200, state())
 
+    // Notes since a rev, optionally waiting for them: the agent's one request between a reviewer's
+    // annotation and the agent reading it. `wait` is capped (a held response is not a webhook and
+    // must not outlive the client's patience); `timedOut` says which of the two happened, so an
+    // agent's loop can tell "nothing yet" from "the request died".
+    if (route === 'GET /notes') {
+      const since = Number(url.searchParams.get('since')) || 0
+      const wait = Math.min(
+        Math.max(Number(url.searchParams.get('wait')) || 0, 0),
+        60_000
+      )
+      const answer = (timedOut: boolean) =>
+        json(res, 200, {
+          ok: true,
+          rev,
+          round,
+          timedOut,
+          notes: state().notes.filter((n) => (n.rev ?? 0) > since)
+        })
+      const ready = notes.some((n) => (n.rev ?? 0) > since)
+      if (ready || wait === 0) return answer(false)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      // `timedOut` is the difference between "the reviewer was quiet" and "a note arrived": the
+      // timer and the waiter wake the same response, and only one of them is a fact about the note.
+      const wake = (timedOut: boolean) => {
+        if (timer) clearTimeout(timer)
+        noteWaiters.delete(onNote)
+        res.removeListener('close', cancel)
+        answer(timedOut)
+      }
+      const onNote = () => wake(false)
+      const cancel = () => {
+        if (timer) clearTimeout(timer)
+        noteWaiters.delete(onNote)
+      }
+      timer = setTimeout(() => wake(true), wait)
+      noteWaiters.add(onNote)
+      res.on('close', cancel)
+      return
+    }
+
+    // The agent's own annotation: the plugin drives a browser, anchors the element with the same
+    // code the console uses, crops it, and writes the note — one request instead of a script, a
+    // sign-in and a second copy of the fingerprint logic on the agent's side.
+    if (route === 'POST /annotate') {
+      if (!annotate)
+        return fail(
+          501,
+          'this review API has no browser: POST /annotate is mounted by a dev server (vitrify), not by the bare handler'
+        )
+      return readBody(req)
+        .then(async (body) => {
+          let result: Awaited<ReturnType<typeof annotate>>
+          try {
+            result = await annotate(body)
+          } catch (err: any) {
+            return fail(400, err.message)
+          }
+          let note: ReviewNote | null = null
+          if (body.comment) {
+            if (!String(body.comment).trim())
+              return fail(400, 'a note needs a comment')
+            const anchor = result.anchor as any
+            const event = append({
+              type: 'note',
+              id: id('n'),
+              comment: String(body.comment),
+              page: anchor?.page ?? body.page ?? '/',
+              origin: anchor?.origin ?? null,
+              anchor: result.anchor,
+              viewport: anchor?.viewport ?? null,
+              // The crop is already a file beside the journal (`shots/…`), not a data URL: this
+              // browser wrote it, so there is nothing to decode here.
+              shot: result.shot
+            })
+            note = state().notes.find((n) => n.id === (event as any).id) ?? null
+          }
+          json(res, 200, {
+            ok: true,
+            rev,
+            anchor: result.anchor ?? null,
+            shot: result.shot ?? null,
+            pageShot: result.pageShot ?? null,
+            errors: result.errors ?? [],
+            note
+          })
+        })
+        .catch((err: any) => fail(400, err.message))
+    }
+
     if (route === 'POST /note') {
       return readBody(req)
         .then((body) => {
@@ -448,6 +587,36 @@ export function createReviewApi({
         .catch((err: any) => fail(400, err.message))
     }
 
+    // A journal is evidence, so nothing is rewritten out of it: a wrong reply (an agent's stray
+    // "test", a note typed on the wrong page) is withdrawn by a tombstone that `state()` honours.
+    if (route === 'POST /retract') {
+      return readBody(req)
+        .then((body) => {
+          let target = Number(body.rev)
+          if (!Number.isFinite(target) && body.noteId) {
+            target = notes.find((n) => n.id === body.noteId)?.rev ?? NaN
+          }
+          if (!Number.isFinite(target) || target < 1)
+            return fail(400, 'retract needs a rev, or a noteId created by one')
+          if (retracted.has(target))
+            return json(res, 200, {
+              ok: true,
+              rev,
+              retracted: target,
+              already: true
+            })
+          const event = append({
+            type: 'retract',
+            // `target`, not `rev`: `append` stamps the event's own rev, and a field called `rev`
+            // here would overwrite it with the rev being withdrawn.
+            target,
+            reason: String(body.reason ?? '')
+          })
+          json(res, 200, { ok: true, rev: event.rev, retracted: target })
+        })
+        .catch((err: any) => fail(400, err.message))
+    }
+
     if (route === 'POST /done') {
       return readBody(req)
         .then((body) => {
@@ -499,6 +668,10 @@ export function createReviewApi({
         journal: journalPath,
         title,
         port: portOf(),
+        // The pid is the identity a session record can be matched against: a record left behind by
+        // the server that just exited names this same port, and a restart must not read that as a
+        // second writer. One process, one journal, one origin — and now, one pid to compare.
+        pid: process.pid,
         rev,
         round,
         writable: isWritable()
@@ -565,9 +738,12 @@ export const REVIEW_API_PATHS = [
   // Namespacing under the plugin's own path makes the collision impossible rather than likely.
   '/review/health',
   '/state',
+  '/notes',
   '/note',
+  '/annotate',
   '/handle',
   '/reply',
+  '/retract',
   '/question',
   '/answer',
   '/done',
