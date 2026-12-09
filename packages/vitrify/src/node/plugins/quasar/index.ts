@@ -286,8 +286,16 @@ export const QuasarPlugin: VitrifyPlugin<QuasarPluginOptions> = async ({
               ]
             },
             optimizeDeps: {
-              exclude: ['quasar'],
-              include: [
+              // Quasar's modules carry the SSR constants (`__QUASAR_SSR_SERVER__` and friends), which
+              // this plugin substitutes per environment. A prebundled copy is built once, for the
+              // client, and the SSR runner then evaluates the client flavour of `install-quasar`:
+              // the server never enters its SSR branch, so `ssrContext._meta` stays empty and the
+              // document is served without `data-server-rendered` or Quasar's `#qmeta-init` — the
+              // two facts its client half reads to know it is hydrating a server-rendered page.
+              // `exclude` (not `include`) is what keeps them environment-local; `ssr.noExternal`
+              // then makes the SSR environment process them with the same transform.
+              exclude: [
+                'quasar',
                 'quasar/src/components.js',
                 'quasar/src/plugins.js',
                 'quasar/src/directives.js',
