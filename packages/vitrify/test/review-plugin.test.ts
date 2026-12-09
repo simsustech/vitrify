@@ -594,3 +594,185 @@ test('POST /retract withdraws a question, and the page stops waiting on it', asy
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+/**
+ * A round takes one verdict. Measured: after round 7 was approved, a later `POST /decision` was
+ * accepted again at a new rev, and the round read as approved twice — the rail then cannot say
+ * whether the page was approved once or reopened. A retry of the *same* verdict is not a second
+ * press, so it must answer `ok` without appending an event.
+ */
+test('POST /decision refuses a second verdict with 409, and an identical retry is idempotent', async () => {
+  const dir = await freshJournal('one-verdict')
+  const api = createReviewApi({ root: dir, title: 'One verdict' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+    return { status: response.status, body: await response.json() }
+  }
+  const journalLines = async () =>
+    (await readFile(join(dir, 'journal.jsonl'), 'utf8'))
+      .split('\n')
+      .filter(Boolean).length
+  try {
+    const done = await post('/done', { page: '/employee/agenda/2026-09-12' })
+    expect(done.body.ok).toBe(true)
+    const first = await post('/decision', {
+      value: 'approve',
+      page: '/employee/agenda/2026-09-12',
+      message: 'ship it'
+    })
+    expect(first.status).toBe(200)
+    expect(first.body.ok).toBe(true)
+    expect(api.state().decision?.value).toBe('approve')
+    const verdictRev = first.body.rev
+    const linesAfterVerdict = await journalLines()
+
+    // The identical retry: accepted, no new event, so the rail does not read two approvals.
+    const retry = await post('/decision', {
+      value: 'approve',
+      page: '/employee/agenda/2026-09-12',
+      message: 'ship it'
+    })
+    expect(retry.status).toBe(200)
+    expect(retry.body.ok).toBe(true)
+    expect(await journalLines()).toBe(linesAfterVerdict)
+    expect(api.state().rev).toBe(verdictRev)
+
+    // A different verdict in a round that already has one: refused, and named.
+    const second = await post('/decision', { value: 'revise', message: 'more' })
+    expect(second.status).toBe(409)
+    expect(second.body.ok).toBe(false)
+    expect(second.body.error).toContain('round 1')
+    expect(second.body.error).toContain('approve')
+    expect(second.body.error).toContain(`rev ${verdictRev}`)
+    expect(second.body.error).toContain('POST /round')
+    // Nothing was appended: a refused verdict is not a fact about the round.
+    expect(await journalLines()).toBe(linesAfterVerdict)
+    expect(api.state().decision?.value).toBe('approve')
+
+    // A new round is how the loop says "the page was reviewed": then a verdict is accepted again.
+    await post('/round', {})
+    const next = await post('/decision', {
+      value: 'revise',
+      message: 'next page'
+    })
+    expect(next.status).toBe(200)
+    expect(api.state().decision?.value).toBe('revise')
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * `POST /decision {"decision":"approve"}` is what a caller reading the skill's own prose sends, and
+ * it used to be dropped with "decision needs value 'approve' or 'revise'" — a verdict lost to a key
+ * name. `value` stays the documented key; `decision` is an alias; neither is a 400 that names both.
+ */
+test('POST /decision accepts `decision` as an alias of `value`, and names both when neither is sent', async () => {
+  const dir = await freshJournal('decision-alias')
+  const api = createReviewApi({ root: dir, title: 'Alias' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  const post = async (body: unknown) => {
+    const response = await fetch(`${base}/decision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+    return { status: response.status, body: await response.json() }
+  }
+  try {
+    const missing = await post({})
+    expect(missing.status).toBe(400)
+    expect(missing.body.error).toContain("'value'")
+    expect(missing.body.error).toContain("'decision'")
+
+    const alias = await post({ decision: 'approve', page: '/x' })
+    expect(alias.status).toBe(200)
+    expect(alias.body.ok).toBe(true)
+    expect(api.state().decision?.value).toBe('approve')
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * `done` and `decision` are two free strings the client chooses, so the rail could not say which
+ * page was approved: `POST /done {"page":"/employee/agenda/2026-09-12"}` followed by a verdict with
+ * no page recorded `page: "/"`. The round's `done` names the page; the verdict inherits it, and a
+ * verdict that contradicts it is refused rather than silently believed.
+ */
+test('a verdict page defaults to the round done page, and a mismatch is 400 naming both', async () => {
+  const dir = await freshJournal('verdict-page')
+  const api = createReviewApi({ root: dir, title: 'Verdict page' })
+  const mount = createHttpServer((req, res) => api.handler(req, res))
+  await new Promise<void>((r) => mount.listen(0, '127.0.0.1', () => r()))
+  const base = `http://127.0.0.1:${(mount.address() as any).port}`
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+    return { status: response.status, body: await response.json() }
+  }
+  const page = '/employee/agenda/2026-09-12'
+  try {
+    await post('/done', { page })
+    // No page in the body: the round's own done page is the answer.
+    const inherited = await post('/decision', { value: 'approve' })
+    expect(inherited.status).toBe(200)
+    expect(api.state().decision?.page).toBe(page)
+    expect(api.state().done?.page).toBe(page)
+    // And replay keeps both: a restart must not move the verdict to '/'.
+    const replayed = createReviewApi({ root: dir, title: 'Verdict page' })
+    expect(replayed.state().decision?.page).toBe(page)
+    expect(replayed.state().done?.page).toBe(page)
+  } finally {
+    await new Promise<void>((r) => mount.close(() => r()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // A body page that contradicts the round's done page: refused, both named.
+  const mismatchDir = await freshJournal('verdict-page-mismatch')
+  const mismatchApi = createReviewApi({ root: mismatchDir, title: 'Mismatch' })
+  const mismatchMount = createHttpServer((req, res) =>
+    mismatchApi.handler(req, res)
+  )
+  await new Promise<void>((r) =>
+    mismatchMount.listen(0, '127.0.0.1', () => r())
+  )
+  const mismatchBase = `http://127.0.0.1:${(mismatchMount.address() as any).port}`
+  try {
+    const post = async (path: string, body: unknown) => {
+      const response = await fetch(`${mismatchBase}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+      return { status: response.status, body: await response.json() }
+    }
+    await post('/done', { page: '/a' })
+    const contradicted = await post('/decision', {
+      value: 'approve',
+      page: '/b'
+    })
+    expect(contradicted.status).toBe(400)
+    expect(contradicted.body.ok).toBe(false)
+    expect(contradicted.body.error).toContain('/a')
+    expect(contradicted.body.error).toContain('/b')
+    expect(mismatchApi.state().decision).toBeNull()
+  } finally {
+    await new Promise<void>((r) => mismatchMount.close(() => r()))
+    rmSync(mismatchDir, { recursive: true, force: true })
+  }
+})

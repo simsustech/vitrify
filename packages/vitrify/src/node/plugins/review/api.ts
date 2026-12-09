@@ -67,13 +67,21 @@ export interface ReviewState {
   journal: string
   notes: ReviewNote[]
   questions: ReviewQuestion[]
-  done: { round: number; at: string; note: string | null } | null
+  /** `page` is the page the reviewer said this round closes; a verdict inherits it. */
+  done: {
+    round: number
+    at: string
+    note: string | null
+    page?: string | null
+  } | null
   decision: {
     value: string
     page: string
     message: string
     round: number
     at: string
+    /** The journal event the verdict was written by — what a 409 for a second verdict names. */
+    rev?: number
   } | null
   waiting: boolean
   open: number
@@ -266,16 +274,24 @@ export function createReviewApi({
       return
     }
     if (event.type === 'done') {
-      done = { round, at: event.at, note: event.note ?? null }
+      done = {
+        round,
+        at: event.at,
+        note: event.note ?? null,
+        page: event.page ?? null
+      }
       return
     }
     if (event.type === 'decision') {
       decision = {
         value: event.value,
-        page: event.page,
+        // A verdict written before `done` carried a page has no other source for it: `apply` has
+        // already seen the `done` event, so the round's own page is the honest fallback.
+        page: event.page ?? done?.page ?? '/',
         message: event.message ?? '',
         round,
-        at: event.at
+        at: event.at,
+        rev: event.rev
       }
     }
   }
@@ -658,7 +674,11 @@ export function createReviewApi({
     if (route === 'POST /done') {
       return readBody(req)
         .then((body) => {
-          const event = append({ type: 'done', note: body.note ?? null })
+          // The page is the round's own fact, not a string the verdict re-invents: a verdict with no
+          // page inherits this one, and one that contradicts it is refused.
+          const page =
+            typeof body.page === 'string' && body.page.trim() ? body.page : null
+          const event = append({ type: 'done', note: body.note ?? null, page })
           json(res, 200, {
             ok: true,
             rev: event.rev,
@@ -674,13 +694,57 @@ export function createReviewApi({
     if (route === 'POST /decision') {
       return readBody(req)
         .then((body) => {
-          if (!['approve', 'revise'].includes(body.value))
-            return fail(400, "decision needs value 'approve' or 'revise'")
+          // `value` is the documented key; `decision` is the one a caller reading the skill's prose
+          // sends, and a verdict lost to a key name is a round that never closes. Both are named on
+          // a 400 so the next caller does not have to guess which key exists.
+          const value = body.value ?? body.decision
+          if (!value || !['approve', 'revise'].includes(value))
+            return fail(
+              400,
+              "decision needs 'value' or 'decision' set to 'approve' or 'revise'"
+            )
+          // The round's `done` names the page it closes. A verdict without a page inherits it, and a
+          // verdict that names another page is a contradiction, not a second opinion.
+          if (
+            typeof body.page === 'string' &&
+            body.page &&
+            done?.page &&
+            body.page !== done.page
+          )
+            return fail(
+              400,
+              `decision page '${body.page}' does not match the round's done page '${done.page}'; ` +
+                'POST /done names the page this round closes'
+            )
+          const page = body.page ?? done?.page ?? '/'
+          const message = String(body.message ?? '')
+          // A round takes one verdict. A retry of the very same one is not a second press (a client
+          // that lost the response re-sends it), so it answers ok with no new event; a different
+          // verdict needs the next round, because the rail cannot say which of the two stands.
+          if (decision) {
+            const same =
+              decision.value === value &&
+              decision.page === page &&
+              decision.message === message
+            if (same)
+              return json(res, 200, {
+                ok: true,
+                rev: decision.rev ?? rev,
+                decision,
+                already: true
+              })
+            const verb = decision.value === 'approve' ? 'approved' : 'revised'
+            return fail(
+              409,
+              `round ${decision.round} was already ${verb} at rev ${decision.rev ?? rev}; ` +
+                'open the next round with POST /round'
+            )
+          }
           const event = append({
             type: 'decision',
-            value: body.value,
-            page: body.page ?? '/',
-            message: String(body.message ?? '')
+            value,
+            page,
+            message
           })
           json(res, 200, {
             ok: true,
