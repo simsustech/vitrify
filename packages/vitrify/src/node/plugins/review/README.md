@@ -67,13 +67,15 @@ identity.
 | --------------------------------------------------------------------- | -------------------------------------------------- |
 | Answers the review API's paths on the app's own origin                | Serve, proxy or touch the app itself               |
 | Writes the journal (`journal.jsonl`, `shots/`, `diag.jsonl`) in `dir` | Terminate TLS or change the app's certs            |
-| Writes `dir/session.json` (pid, port, url) when it listens            | Register itself in the harness's session registry  |
+| Writes `dir/session.json` (pid, port, url, `api`) when it listens     | Register itself in the harness's session registry  |
 | Injects a dev-only capture module for the page's errors               | Paint anything into the page, or prevent any click |
 | Ships nothing in a build (`apply: 'serve'`, `command !== 'dev'`)      | Exist in `vite build` output at all                |
 
 The paths: `GET /state`; `GET /notes?since=&wait=` (a held request that answers when a note lands);
 `POST /note`, `/annotate`, `/handle`, `/reply`, `/retract`, `/question`, `/answer`, `/done`,
-`/decision`, `/round`, `/diag`; plus `GET /diag` (the page's error tail) and `GET /review/health`.
+`/decision`, `/round`, `/diag`; `GET|POST /e2e` and `GET|POST /e2e/targets` (the change→specs
+stream — `POST /e2e/targets` is the plugin's own answer, `POST /e2e` the reporter's events);
+`GET|POST /review/browser`; plus `GET /diag` (the page's error tail) and `GET /review/health`.
 Everything else falls through to Vite — the app owns its own routes.
 
 `GET /notes?since=&wait=` answers with the notes after `since` **and** `kinds` — the kinds of journal
@@ -82,10 +84,11 @@ event that woke it (`note`, `reply`, `question`, `answer`, `done`, `decision`, `
 an approval, which a request carrying only `notes` could not say.
 
 `/annotate` is the agent's own annotation: the plugin drives the app's Playwright (resolved from the
-app root — an e2e stack already has a browser; vitrify ships none), signs in with the app's own flow,
-anchors the element with the fingerprint the console uses (`helpers/review-anchor.ts`), crops it, and
-writes the note. `POST /retract` withdraws an event by rev — a journal is evidence, so the tombstone
-is an event too and `state()` hides what it covered.
+app root, the dev server's own package and the repo root above each — an e2e stack already has a
+browser; vitrify ships none), signs in with the app's own flow, anchors the element with the
+fingerprint the console uses (`helpers/review-anchor.ts`), crops it, and writes the note.
+`POST /retract` withdraws an event by rev — a journal is evidence, so the tombstone is an event too
+and `state()` hides what it covered.
 
 `/review/health` is deliberately **not** `/health`: apps very often own that name themselves (a
 platform probe, `registerHealthRoutes`), and where they do the app's route answers first and the
@@ -95,15 +98,38 @@ may be unwritable.
 ## The agent's side
 
 The plugin leaves the journal where the harness's tools look, so a session is named by **the journal
-dir**, and the port comes from that dir's `session.json` — never typed:
+dir**, and every URL comes from that dir's `session.json` — never typed, never swept out of a port
+range, never read off `/review/health` (that is the liveness probe, not the discovery mechanism).
+The record carries `pid`, `port`, `url`, and an `api` block naming each command and the journal's
+sibling files, so a consumer assembles neither:
+
+```json
+{
+  "port": 3103,
+  "url": "http://localhost:3103",
+  "api": {
+    "state": "http://localhost:3103/state",
+    "notes": "http://localhost:3103/notes?since=0&wait=0",
+    "e2e": "http://localhost:3103/e2e?since=0&wait=0",
+    "targets": "http://localhost:3103/e2e/targets",
+    "annotate": "http://localhost:3103/annotate",
+    "browser": "http://localhost:3103/review/browser",
+    "files": {
+      "journal": "<app-root>/.review/default/journal.jsonl",
+      "e2e": "<app-root>/.review/default/e2e.jsonl",
+      "diag": "<app-root>/.review/default/diag.jsonl"
+    }
+  }
+}
+```
 
 ```sh
-dir=.review/default; port=$(node -p "require('./$dir/session.json').port")
-curl -s "http://localhost:$port/state"
-curl -s "http://localhost:$port/notes?since=0&wait=60000"        # the reviewer's next note
-curl -s -X POST "http://localhost:$port/annotate" -H 'content-type: application/json' \
+dir=.review/default; url=$(node -p "require('./$dir/session.json').url")
+curl -s "$url/state"
+curl -s "$url/notes?since=0&wait=60000"        # the reviewer's next note
+curl -s -X POST "$url/annotate" -H 'content-type: application/json' \
   -d '{"page":"/employee/kennellayout","locator":"#kennel1","signIn":{"email":"…","password":"…"},"comment":"…"}'
-curl -s -X POST "http://localhost:$port/retract" -H 'content-type: application/json' \
+curl -s -X POST "$url/retract" -H 'content-type: application/json' \
   -d '{"rev":41,"reason":"typed on the wrong page"}'
 ```
 
@@ -116,8 +142,9 @@ beside the app, and two servers on one journal is the failure this plugin exists
 ## `/review/browser` — one browser, lent to an agent
 
 The human's page and the agent's page used to be two different browsers. `POST /review/browser`
-launches **one** headless browser for the app under review (the app's own Playwright, lazily
-imported), opens it on the app's origin, and answers with its CDP endpoint:
+launches **one** headless browser for the app under review (the app's own Playwright, resolved from
+the same roots `POST /annotate` uses and lazily imported), opens it on the app's origin, and answers
+with its CDP endpoint:
 
 ```sh
 curl -s -X POST http://localhost:<port>/review/browser -d '{}' -H 'content-type: application/json'
@@ -127,24 +154,26 @@ curl -s -X POST http://localhost:<port>/review/browser -d '{}' -H 'content-type:
 
 An agent registers that command as an MCP server (`pi mcp add …`) and drives the same browser — same
 origin, same sign-in (the profile lives under the journal dir, so it survives a reload). `GET` reports
-`{ browser, starting, mcp }`; `POST {"close":true}` closes it; the dev server takes it down with it.
+`{ browser, starting, mcp }` — with no Playwright it is a `200` and `browser: null`; `POST` is the
+route that tries to launch, and an app with no Playwright gets `501` and the install command, never a
+downloaded second copy. `POST {"close":true}` closes it; the dev server takes it down with it.
 
 Why CDP and not MCP inside the plugin: Playwright's MCP server speaks SSE on `--port` and pi does not
 support that transport, while its stdio mode is launched by the agent anyway. The endpoint is the part
-only the app's dev server can provide, so that is the part it publishes. An app with no Playwright
-gets `501` and the install command, never a downloaded second copy.
+only the app's dev server can provide, so that is the part it publishes.
 
 ## The loop's five commands
 
-Everything a review loop needs answers on the dev server's own origin; `session.json` names the port
-and lists the URLs, so nothing is typed twice.
+Everything a review loop needs answers on the dev server's own origin. The port and every URL come
+from the journal dir's `session.json` (root `port`/`url` and the `api` block, see _The agent's side_),
+so nothing is typed twice.
 
 ```sh
-dir=.review/default; url=$(node -p "require('./$dir/session.json').url")   # never a typed port
+dir=.review/default; url=$(node -p "require('./$dir/session.json').url")
 
 # 1 what the agent changed, and which specs cover it
 curl -s -X POST -H 'content-type: application/json' -d '{"changed":["src/pages/X.vue"]}' $url/e2e/targets
-#   -> {"ok":true,"tests":[{"file":"…","rule":"route"}],"unmapped":[]}
+#   -> {"ok":true,"changed":["src/pages/X.vue"],"tests":[{"file":"…","rule":"route"}],"unmapped":[]}
 #      `unmapped` is a finding about coverage, not a tool failure.
 
 # 2 the run of those specs (its reporter posts progress to POST /e2e)
@@ -162,6 +191,19 @@ curl -s -X POST -H 'content-type: application/json' \
 curl -s -X POST $url/review/browser          # -> {cdp, mcp}
 ```
 
+A held `GET` answers the moment **one** event lands, not when a batch is complete: one response never
+replays a reporter's whole batch, so keep the `rev` it returns and ask again from it (the console and
+the agent each hold their own cursor, and neither steals the other's events). `GET /e2e/targets` is
+the same stream narrowed to `kind: targets` — the answer to a changed file, without the run's noise.
+
+Three rules produce the answer and every target names the one that did: `override` (the app's own
+`e2e.targets` glob), `route` (the route table says which URL a module renders and a spec's
+`page.goto` says which URL it exercises — a route wired through a static import, `component: Page`
+or `components: { default: Page }`, maps exactly like a dynamic one), and `name` (the module's own
+name in a spec's path, a lead rather than a proof). A file no rule reaches is `unmapped`; a route
+table the scanner cannot pair (a template path, a spread group) is reported in `unparsed`, never
+guessed at.
+
 **Keep a run's artefacts out of the dev server's watched root.** A report or an auth state written
 under the root restarts fastify mid-run (`ERR_CONNECTION_REFUSED`, then 401 on the next file); the
 plugin ignores the usual artefact paths, but a suite that writes somewhere new should point at `/tmp`.
@@ -172,11 +214,12 @@ drop under a live pool answers `500` until it reconnects.
 
 ## One journal, one writer — and how that is decided
 
-`session.json` is written when the dev server listens (pid, port, url). On the next start the plugin
-reads it and asks two questions: **does the recorded port answer**, and **is the pid that answers the
-one the record names** (`/review/health` reports its own pid). A record left by a killed server names
-a dead pid and a port this server has just bound — the answer is this process, not a stranger — so
-the file is replaced and the API serves normally. A pid that answers while its port does not
+`session.json` is written when the dev server listens (pid, port, url, and the `api` block). On the
+next start the plugin reads it and asks two questions: **does the recorded port answer**, and **is
+the pid that answers the one the record names** (`/review/health` reports its own pid). A record left
+by a killed server names a dead pid and a port this server has just bound — the answer is this
+process, not a stranger — so the file is replaced and the API serves normally. A pid that answers
+while its port does not
 (`SIGSTOP`, a zombie, a recycled pid) is the opposite trap: `process.kill(pid, 0)` says "alive" for
 all three, which is why it is not the test. When a _different_ live server really owns the journal, the
 API answers **409** with its pid and port, and the app keeps serving — a refusal to mount, never a
@@ -188,10 +231,11 @@ replay keeps the withdrawal after a restart, and `state()` reports `retracted` a
 
 ## `POST /annotate` and the app's sign-in
 
-The route drives the app's own Playwright (resolved from the app root — an app's e2e stack already
-has a browser; vitrify ships none) and anchors the element with the fingerprint the console uses
-(`helpers/review-anchor.ts`). Playwright is imported lazily, so a dev server that never annotates
-never loads it.
+The route drives the app's own Playwright (resolved from the app root, the dev server's own package
+(the process's cwd) and the repo root above each — a split app keeps its browser under the package
+that serves it, not always the one being reviewed; vitrify ships none) and anchors the element with
+the fingerprint the console uses (`helpers/review-anchor.ts`). Playwright is imported lazily, so a
+dev server that never annotates never loads it.
 
 Sign-in is **app-shaped**, because an app that authenticates with a bearer token has nothing in a
 cookie jar to replay:
@@ -215,7 +259,9 @@ travel to a second tab.
 In dev the plugin injects a capture module (`/@vitrify-review-client`) that forwards `error`,
 `unhandledrejection` and `console.error` over **Vite's own HMR websocket**
 (`import.meta.hot.send('vitrify-review:diag', …)`, falling back to `POST /diag` when the socket is
-disabled). Entries land in `dir/diag.jsonl` with message, stack, page and origin — rate-capped
+disabled). The tag lands exactly once: Vite's own `tags` descriptor places it (in the head, else
+the body, else after the doctype), rather than a rewritten document plus a tag. Entries land in
+`dir/diag.jsonl` with message, stack, page and origin — rate-capped
 (10 in the first 10 s, then one per 5 s) and deduplicated, so a render loop that throws every frame
 cannot own the journal.
 
@@ -246,8 +292,9 @@ edits to the reviewer; now the reviewer's page failures reach the agent next to 
   (17000–17999, 19000–19999) reach the host; bind the dev server inside one and the reviewer's
   browser can reach it. The console adopts the page's own origin either way, so the number itself
   only has to be reachable.
-- **Release floor.** `ReviewPlugin` is a vitrify `minor` (changeset `.changeset/review-plugin.md`)
-  on top of 0.33.0; an app on an older release needs this one, or a workspace link to this repo.
+- **Release floor.** `ReviewPlugin` shipped in vitrify 0.34.0; the e2e stream, `POST /e2e/targets`
+  and `POST /review/browser` are the unreleased `minor` in `.changeset/e2e-targets.md`. An app on an
+  older release needs that one, or a workspace link to this repo.
 - **This is a review surface, not the harness's review server.** No Playwright crops, no registry
   entry, no `hostPort` mapping. Those belong to a harness that drives a review server of its own.
 
@@ -256,8 +303,13 @@ edits to the reviewer; now the reviewer's page failures reach the agent next to 
 | File                               | What it is                                                                                                             |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `index.ts`                         | `reviewVitePlugin` (the raw Vite plugin) and `ReviewPlugin` (vitrify's shape, dev-only); capture module; session write |
-| `api.ts`                           | The API itself: journal replay, the routes, `GET /diag`, the diag writer                                               |
+| `api.ts`                           | The API itself: journal replay, the routes, `GET /diag`, the diag writer, the e2e stream                               |
+| `annotate.ts`                      | `POST /annotate`'s browser: Playwright resolution, the app's sign-in, `ANCHOR_SOURCE` injection, the crops             |
+| `browser.ts`                       | `POST /review/browser`: one persistent Chromium, its CDP endpoint, the MCP hint                                        |
+| `e2e.ts`                           | The change→specs mapping: the route table's scanner, the route/name/override rules                                     |
+| `reporter.ts`                      | The Playwright reporter that posts a run's progress to `POST /e2e`                                                     |
 | `../../test/review-plugin.test.ts` | The whole claim against a real Vite dev server, including a real websocket client                                      |
+| `../../test/loop-runbook.test.ts`  | The five commands of the loop, in order, against a real dev server; a doc that drifts fails here                       |
 
 The API in `api.ts` replaced an earlier implementation of the same paths. The client on the
 other end pins its side against these scenarios, so the two cannot drift silently: if you change a
