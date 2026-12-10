@@ -12,6 +12,7 @@ import type { Plugin } from 'vite'
 import type { VitrifyPlugin } from '../index.js'
 import { createReviewApi, REVIEW_API_PATHS } from './api.js'
 import { annotatePage } from './annotate.js'
+import { launchReviewBrowser, mcpHint, type ReviewBrowser } from './browser.js'
 import {
   buildIndex,
   indexStale,
@@ -335,6 +336,12 @@ export function reviewVitePlugin({
   let e2eTimer: ReturnType<typeof setTimeout> | undefined
   /** The socket the page's own client listens on; set by `configureServer`. */
   let e2eServer: any = null
+  /** The one browser this review lends an agent, once someone asks for it. */
+  let reviewBrowser: {
+    browser: ReviewBrowser
+    close: () => Promise<void>
+  } | null = null
+  let reviewBrowserStarting: Promise<ReviewBrowser> | null = null
 
   /**
    * Queue a changed file for the next e2e answer.
@@ -421,6 +428,66 @@ export function reviewVitePlugin({
       server.middlewares.use((req: any, res: any, next: any) => {
         const pathname = new URL(req.url, 'http://localhost').pathname
         if (!ROUTES.has(pathname)) return next()
+        // The review's own browser, published as a CDP endpoint so an agent-side browser tool
+        // attaches to the pages the reviewer is looking at instead of opening a second browser.
+        if (pathname === '/review/browser') {
+          const answer = (status: number, body: unknown) => {
+            res.writeHead(status, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store'
+            })
+            res.end(JSON.stringify(body))
+          }
+          if (req.method === 'GET') {
+            return answer(200, {
+              ok: true,
+              browser: reviewBrowser?.browser ?? null,
+              starting: Boolean(reviewBrowserStarting),
+              mcp: reviewBrowser ? mcpHint(reviewBrowser.browser.cdp) : null
+            })
+          }
+          if (req.method !== 'POST')
+            return answer(405, { ok: false, error: 'GET or POST only' })
+          return readJson(req)
+            .then(async (body) => {
+              if (body?.close === true && reviewBrowser) {
+                await reviewBrowser.close()
+                reviewBrowser = null
+                return answer(200, { ok: true, browser: null })
+              }
+              reviewBrowserStarting ??= launchReviewBrowser({
+                appRoot: server.config.root,
+                // The origin the reviewer has open is the app's: one origin, one sign-in.
+                origin: `${server.config.server.https ? 'https' : 'http'}://localhost:${boundPort ?? server.config.server.port ?? 0}`,
+                profileDir: journalDir,
+                args: Array.isArray(body?.args) ? body.args.map(String) : [],
+                headless: body?.headless === false ? false : true
+              })
+                .then((launched) => {
+                  reviewBrowser = launched
+                  return launched.browser
+                })
+                .catch((err: any) => {
+                  reviewBrowserStarting = null
+                  throw err
+                })
+              try {
+                const browser = await reviewBrowserStarting
+                answer(200, { ok: true, browser, mcp: mcpHint(browser.cdp) })
+              } catch (err: any) {
+                answer(501, {
+                  ok: false,
+                  error: `${err?.message ?? err} — the review lends the app's own Playwright, so this app needs one installed (\`pnpm add -D playwright\`)`
+                })
+              }
+            })
+            .catch((err: any) =>
+              answer(400, {
+                ok: false,
+                error: err?.message ?? 'unreadable body'
+              })
+            )
+        }
         // `POST /e2e/targets` is the plugin's question, not the journal's: the route table and the
         // spec text live in this process, so the index answers it and the API only streams.
         if (req.method === 'POST' && pathname === '/e2e/targets') {
@@ -658,6 +725,13 @@ export function reviewVitePlugin({
   // The dev server calls this after a server that is not Vite's bound the port (fastify mode),
   // because Vite's own 'listening' event never fires there.
   reviewPlugin.announceSession = (address) => announceSession?.(address)
+  // A dev server that is killed takes its browser with it: a Chromium left behind holds the profile
+  // dir and a port, and the next review fails to start for a reason nobody can see.
+  const closeBrowser = () => {
+    void reviewBrowser?.close().catch(() => undefined)
+    reviewBrowser = null
+  }
+  process.once('exit', closeBrowser)
   return reviewPlugin
 }
 

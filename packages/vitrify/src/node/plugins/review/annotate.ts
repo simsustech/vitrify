@@ -71,15 +71,19 @@ export interface AnnotateResult {
 interface PlaywrightLike {
   chromium: {
     launch(options?: object): Promise<any>
+    /** Needed by the review browser: one persistent profile, so a sign-in survives a reload. */
+    launchPersistentContext(dir: string, options?: object): Promise<any>
   }
   [key: string]: unknown
 }
 
 /**
  * An app's browser, if it has one. `@playwright/test` is the common name; `playwright` the bare one.
+ * Exported because the review browser (`/review/browser`) launches from the same stack — one resolver,
+ * one list of candidates, one error message when the app has no Playwright.
  * The candidate list is resolved from the app root because that is whose e2e stack is being reused.
  */
-async function loadPlaywright(appRoot: string): Promise<PlaywrightLike> {
+export async function loadPlaywright(appRoot: string): Promise<PlaywrightLike> {
   const requireFromApp = createRequire(join(appRoot, 'package.json'))
   const tried: string[] = []
   for (const name of ['playwright', '@playwright/test', 'playwright-core']) {

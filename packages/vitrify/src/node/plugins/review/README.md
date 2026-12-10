@@ -113,6 +113,27 @@ reviewer's console shows the answer on the note rather than an empty thread.
 Do **not** use `review_open` for a dev-server review: `review_open` starts a second review server
 beside the app, and two servers on one journal is the failure this plugin exists to avoid.
 
+## `/review/browser` — one browser, lent to an agent
+
+The human's page and the agent's page used to be two different browsers. `POST /review/browser`
+launches **one** headless browser for the app under review (the app's own Playwright, lazily
+imported), opens it on the app's origin, and answers with its CDP endpoint:
+
+```sh
+curl -s -X POST http://localhost:<port>/review/browser -d '{}' -H 'content-type: application/json'
+# {"ok":true,"browser":{"cdp":"http://127.0.0.1:9333","origin":"http://localhost:3103"},
+#  "mcp":"npx -y @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:9333 --headless --ignore-https-errors"}
+```
+
+An agent registers that command as an MCP server (`pi mcp add …`) and drives the same browser — same
+origin, same sign-in (the profile lives under the journal dir, so it survives a reload). `GET` reports
+`{ browser, starting, mcp }`; `POST {"close":true}` closes it; the dev server takes it down with it.
+
+Why CDP and not MCP inside the plugin: Playwright's MCP server speaks SSE on `--port` and pi does not
+support that transport, while its stdio mode is launched by the agent anyway. The endpoint is the part
+only the app's dev server can provide, so that is the part it publishes. An app with no Playwright
+gets `501` and the install command, never a downloaded second copy.
+
 ## One journal, one writer — and how that is decided
 
 `session.json` is written when the dev server listens (pid, port, url). On the next start the plugin

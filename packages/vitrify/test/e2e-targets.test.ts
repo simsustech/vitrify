@@ -349,3 +349,18 @@ test('a bad reporter body is refused with a reason, not a 404', async () => {
   expect(answer.ok).toBe(false)
   expect(answer.error).toContain('kind')
 })
+
+test('the review lends no browser without one installed, and says how to get one', async () => {
+  const empty = await (await fetch(`${base}/review/browser`)).json()
+  expect(empty.browser).toBeNull()
+  const started = await fetch(`${base}/review/browser`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}'
+  })
+  // This fixture app has no Playwright, which is the honest failure: the review lends the app's own
+  // browser, so an app without one is told what to install rather than given a second copy.
+  expect(started.status).toBe(501)
+  const body = await started.json()
+  expect(body.error).toContain('playwright')
+})

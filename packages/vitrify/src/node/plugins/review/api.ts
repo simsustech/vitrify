@@ -1017,6 +1017,7 @@ export const REVIEW_API_PATHS = [
   '/decision',
   '/round',
   '/diag',
+  '/review/browser',
   '/e2e',
   '/e2e/targets'
 ] as const

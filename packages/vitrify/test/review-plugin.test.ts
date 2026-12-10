@@ -776,3 +776,26 @@ test('a verdict page defaults to the round done page, and a mismatch is 400 nami
     rmSync(mismatchDir, { recursive: true, force: true })
   }
 })
+
+/**
+ * A review surface must not reach a shipped bundle. Two gates, because the interesting one is the
+ * one a reviewer would skip: the factory refuses anything but a dev command, and the raw plugin is
+ * `apply: 'serve'` so Vite never applies it in a build even if a config mounts it.
+ */
+test('the plugin is absent from a production build, by the factory and by the hook', async () => {
+  const { ReviewPlugin, reviewVitePlugin } =
+    await import('../src/node/plugins/review/index.js')
+  const built = await ReviewPlugin({
+    command: 'build',
+    mode: 'production',
+    options: {}
+  } as any)
+  expect(built.plugins).toEqual([])
+  const served = await ReviewPlugin({
+    command: 'dev',
+    mode: 'development',
+    options: {}
+  } as any)
+  expect(served.plugins?.length).toBe(1)
+  expect(reviewVitePlugin().apply).toBe('serve')
+})

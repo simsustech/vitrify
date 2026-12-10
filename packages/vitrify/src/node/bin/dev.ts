@@ -59,6 +59,31 @@ const getFirstOpenPort = async (portNumber: number): Promise<number> => {
   return getFirstOpenPort(portNumber + 1)
 }
 
+/**
+ * Every dev server this helper creates, in this process.
+ *
+ * A full-stack dev server is two Vites: the one serving the app, and the one a framework plugin
+ * starts for the document it renders. Only the second carries the app's own plugins, so a plugin that
+ * needs telling when the fastify server listened (the review plugin writes its session record) is
+ * unreachable from the code path that knows the port — it walks this process's dev server instead.
+ */
+const devServers = new Set<any>()
+
+/** Tell every dev server's plugins that a server bound a port. Never a throw: one plugin's gap
+ *  must not take a dev server down. */
+export function announceDevServers(address: { port: number } | null): void {
+  if (!address) return
+  for (const devServer of devServers) {
+    for (const plugin of devServer?.config?.plugins ?? []) {
+      try {
+        ;(plugin as any)?.announceSession?.(address)
+      } catch {
+        /* a plugin's announcement is its own business */
+      }
+    }
+  }
+}
+
 export async function createVitrifyDevServer({
   port = 3000,
   logLevel = 'info',
@@ -194,6 +219,7 @@ export async function createVitrifyDevServer({
     }
   })
 
+  devServers.add(vitrifyDevServer)
   return vitrifyDevServer
 }
 
@@ -327,6 +353,11 @@ export async function createServer({
       for (const plugin of vite.config.plugins) {
         ;(plugin as any)?.announceSession?.(bound)
       }
+      // The second Vite — the one a framework plugin starts for the document, and the only one
+      // carrying the app's own plugins — is not in this list. It is reachable through the helper
+      // that created it, and a plugin mounted there (a review API on the app's config) needs the
+      // port just as much: without it the journal has no session record to discover it by.
+      announceDevServers({ port: bound.port })
     }
     server = app.server
 
