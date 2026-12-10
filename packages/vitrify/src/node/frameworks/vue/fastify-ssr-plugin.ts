@@ -96,7 +96,14 @@ const ssrPluginBody: FastifyPluginAsync<FastifySsrOptions> = async (
     }
     // Mounting a borrowed server's middleware a second time is what made the two chains diverge:
     // the outer server already mounted it, so only a server this plugin started needs mounting.
-    if (ownVite) fastify.use(vite.middlewares)
+    //
+    // Mounted under its own base, not at `/`: a second app in the same process (this plugin is how
+    // the interaction UI runs inside the provider's server) has its own Vite, and Vite's base
+    // middleware passes a non-base URL straight through in middleware mode. Mounted at `/`, that
+    // chain answered every URL before the host's chain existed and served the *interaction* client
+    // entry for the host's pages — `window.__BASE_URL__` then sent the host's router to
+    // `/interaction/`, which has no uid, so every login landed on an empty interaction document.
+    if (ownVite) fastify.use(options.baseUrl, vite.middlewares)
 
     fastify.get(`${options.baseUrl}*`, async (req, res) => {
       try {
