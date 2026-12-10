@@ -162,6 +162,21 @@ Why CDP and not MCP inside the plugin: Playwright's MCP server speaks SSE on `--
 support that transport, while its stdio mode is launched by the agent anyway. The endpoint is the part
 only the app's dev server can provide, so that is the part it publishes.
 
+### A dependency installed elsewhere freezes the loop
+
+The app is served by a dev server that resolves its dependencies through the workspace's link
+graph, so a `pnpm install` in a repo the app `link:`s into breaks the running server in ways git
+never shows: a `link:` target rewritten to a `/tmp` mirror leaves a 22-byte placeholder where a
+package should be (`Cannot find module '@modular-api/api'`), a pruned store entry leaves a dangling
+symlink, and Vite's dependency cache keeps the old resolution (`/interaction/<uid>` answers **500**
+with `Cannot find module 'vue-router'` — which reads as a broken login form, because that is all the
+e2e capture sees).
+
+The rule: **after any install in a repo the app links, restart the dev server, and never point an
+app's `link:` at a path outside `~/Projects`.** A worker that needs a modified dependency should get
+that dependency as a normal commit in its own repo — a `/tmp` mirror is invisible in `git status`
+and dies with the sandbox that made it.
+
 ## The loop's five commands
 
 Everything a review loop needs answers on the dev server's own origin. The port and every URL come
