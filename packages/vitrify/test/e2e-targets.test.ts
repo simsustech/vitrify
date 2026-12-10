@@ -385,3 +385,24 @@ test("a run's artefacts do not restart the dev server, and source does", async (
   ])
     expect(isRunArtefact(path), path).toBe(false)
 })
+
+test('a route wired through a static import is mapped, not reported as unmapped', () => {
+  // `component: BuildingsPage` and `components: { default: ServicesPage }` are how half the app's
+  // routes are declared; the dynamic-import pass alone saw neither, so a page that has specs
+  // answered `unmapped` — the one answer worse than no answer.
+  const source = `
+import BuildingsPage from '../pages/admin/configuration/BuildingsPage/BuildingsPage.vue'
+import { ServicesPage } from '../pages/admin/configuration/ServicesPage.vue'
+const routes = [{ path: 'admin', children: [
+  { path: 'buildings', component: BuildingsPage },
+  { path: 'services', components: { default: ServicesPage } }
+] }]`
+  const index = indexRoutes(source, 'src/router')
+  expect(index.routes.map((route) => [route.full, route.module])).toEqual([
+    [
+      '/admin/buildings',
+      'src/pages/admin/configuration/BuildingsPage/BuildingsPage.vue'
+    ],
+    ['/admin/services', 'src/pages/admin/configuration/ServicesPage.vue']
+  ])
+})

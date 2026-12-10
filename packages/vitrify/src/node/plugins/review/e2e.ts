@@ -73,6 +73,49 @@ export interface TargetOverrides {
 /** The spec-file count of the last index read, so an add or a delete is noticed. */
 let specCount = -1
 
+/**
+ * Routes declared with a *static* import: `import BuildingsPage from '../pages/…'` and later
+ * `component: BuildingsPage`, or `components: { default: BuildingsPage }`. The dynamic-import pass
+ * above only sees `import('…')`, so a page wired this way came back `unmapped` — a page that has
+ * specs reported as having none is worse than no answer at all.
+ */
+function staticImports(source: string, baseDir: string): Map<string, string> {
+  const names = new Map<string, string>()
+  for (const match of source.matchAll(
+    /import\s+([A-Za-z_$][\w$]*)\s+from\s*(?:'([^']*)'|"([^"]*)"|`([^`]*)`)/g
+  )) {
+    const target = match[2] ?? match[3] ?? match[4] ?? ''
+    if (!target || target.includes('${')) continue
+    names.set(
+      match[1],
+      baseDir
+        ? normalize(join(baseDir, target)).split(sep).join('/')
+        : toPosix(target)
+    )
+  }
+  for (const match of source.matchAll(
+    /import\s*\{([^}]*)\}\s*from\s*(?:'([^']*)'|"([^"]*)"|`([^`]*)`)/g
+  )) {
+    const target = match[2] ?? match[3] ?? match[4] ?? ''
+    if (!target || target.includes('${')) continue
+    for (const part of match[1].split(',')) {
+      const name = part
+        .trim()
+        .split(/\s+as\s+/)
+        .pop()
+        ?.trim()
+      if (!name) continue
+      names.set(
+        name,
+        baseDir
+          ? normalize(join(baseDir, target)).split(sep).join('/')
+          : toPosix(target)
+      )
+    }
+  }
+  return names
+}
+
 const PATH_TOKEN = /\bpath:\s*(?:'([^']*)'|"([^"]*)"|`([^`]*)`)/g
 const IMPORT_TOKEN = /\bimport\(\s*(?:'([^']*)'|"([^"]*)"|`([^`]*)`)/g
 const GOTO_TOKEN =
@@ -183,6 +226,18 @@ export function indexRoutes(source: string, baseDir = ''): RoutesIndex {
     owner.module = baseDir
       ? normalize(join(baseDir, target)).split(sep).join('/')
       : toPosix(target)
+  }
+
+  // Static-import wiring: the name declared in the route resolves to the module it was imported from.
+  const names = staticImports(source, baseDir)
+  const ordered = routes.slice().sort((a, b) => a.at - b.at)
+  for (let i = 0; i < ordered.length; i++) {
+    const route = ordered[i]
+    if (route.module) continue
+    const slice = source.slice(route.at, ordered[i + 1]?.at ?? source.length)
+    const wiring = /(?:component|default)\s*:\s*([A-Za-z_$][\w$]*)/.exec(slice)
+    const module = wiring ? names.get(wiring[1]) : undefined
+    if (module) route.module = module
   }
 
   if (/\.\.\.\s*[A-Za-z_][A-Za-z0-9_]*/.test(source)) {
