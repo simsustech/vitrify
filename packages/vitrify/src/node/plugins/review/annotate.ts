@@ -83,9 +83,34 @@ interface PlaywrightLike {
  * one list of candidates, one error message when the app has no Playwright.
  * The candidate list is resolved from the app root because that is whose e2e stack is being reused.
  */
-export async function loadPlaywright(appRoot: string): Promise<PlaywrightLike> {
-  const requireFromApp = createRequire(join(appRoot, 'package.json'))
+export async function loadPlaywright(root: string): Promise<PlaywrightLike> {
+  // The browser usually lives in the package the app is *served from*, which is not always the
+  // package the app renders for: a split app keeps Playwright under `packages/api` while the page
+  // under review lives in `packages/app`, and `/review/browser` answered "no Playwright" there.
+  // Candidate roots: the given one, the process's cwd (the dev server's own package), its parent
+  // (the repo root, where a hoisted dependency resolves), and the given one's parent.
+  const roots = [
+    root,
+    process.cwd(),
+    join(root, '..'),
+    join(process.cwd(), '..')
+  ].filter(Boolean)
   const tried: string[] = []
+  for (const candidate of new Set(roots)) {
+    const requireFromApp = createRequire(join(candidate, 'package.json'))
+    const found = await tryLoad(requireFromApp, tried)
+    if (found) return found
+  }
+  throw new Error(
+    `review: no Playwright under ${[...new Set(roots)].join(', ')} — install one to use this route: ` +
+      `\`pnpm add -D playwright\` (tried ${tried.join(', ')})`
+  )
+}
+
+async function tryLoad(
+  requireFromApp: NodeRequire,
+  tried: string[]
+): Promise<PlaywrightLike | null> {
   for (const name of ['playwright', '@playwright/test', 'playwright-core']) {
     try {
       const resolved = requireFromApp.resolve(name)
@@ -101,10 +126,7 @@ export async function loadPlaywright(appRoot: string): Promise<PlaywrightLike> {
       tried.push(`${name} (missing)`)
     }
   }
-  throw new Error(
-    `review: no Playwright under ${appRoot} — install one to use POST /annotate: ` +
-      `\`pnpm add -D playwright\` (tried ${tried.join(', ')})`
-  )
+  return null
 }
 
 const stamp = () => {
