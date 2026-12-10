@@ -98,6 +98,12 @@ export interface ReviewApi {
   shotsDir: string
   /** The diag stream's writer, shared by POST /diag and the HMR-socket listener. */
   writeDiag: (entry: Record<string, unknown>) => void
+  /**
+   * The e2e stream's writer, shared by `POST /e2e` and the plugin's change hook: the change hook
+   * writes the targets event, a Playwright reporter writes the run's progress, and both land in
+   * one ordered stream the agent and the console read from their own cursor.
+   */
+  writeE2e: (event: Record<string, unknown>) => { rev: number }
   /** Re-point the reported port, for a second server mounting the same journal. */
   setPort: (next: () => number | null) => void
 }
@@ -425,6 +431,82 @@ export function createReviewApi({
     )
   }
 
+  // ----------------------------------------------------------------------------------------------
+  // The e2e stream: which specs a change touches, and how the run of those specs is going.
+  //
+  // It is not the notes journal: a run emits one event per test step, which is a rate the review
+  // journal was never shaped for (it caps the page's own errors at one per 5 s for exactly that
+  // reason). So this stream is a bounded ring in memory plus a file that rotates instead of growing
+  // without end, and every reader keeps its own cursor — the console holds one request, the agent
+  // holds another, and neither steals the other's events.
+  // ----------------------------------------------------------------------------------------------
+  const e2ePath = join(root, 'e2e.jsonl')
+  /** How many lines the file holds before it is rotated to `e2e.1.jsonl`. Evidence, not unbounded. */
+  const E2E_FILE_LINES = 5_000
+  /** How many events the memory ring keeps — long enough for a second reader to catch up. */
+  const E2E_RING = 500
+  let e2eRev = 0
+  let e2eLines = 0
+  const e2eEvents: { rev: number; kind: string; [key: string]: unknown }[] = []
+  const e2eWaiters = new Set<() => void>()
+
+  function replayE2e() {
+    if (!existsSync(e2ePath)) return
+    for (const line of readFileSync(e2ePath, 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      let event: any
+      try {
+        event = JSON.parse(line)
+      } catch {
+        continue // a half-written last line is a crash, not an event
+      }
+      if (!event || typeof event.kind !== 'string') continue
+      const rev = Number(event.rev) || 0
+      e2eRev = Math.max(e2eRev, rev)
+      e2eLines++
+      e2eEvents.push(event)
+    }
+    while (e2eEvents.length > E2E_RING) e2eEvents.shift()
+  }
+
+  /**
+   * Append one e2e event and wake every held request. Rotation is a rename plus a fresh file: a
+   * stream this chatty cannot keep everything, and pretending otherwise fills a disk overnight.
+   */
+  function writeE2e(event: Record<string, unknown>) {
+    e2eRev += 1
+    const stamped: { rev: number; kind: string; [key: string]: unknown } = {
+      ...event,
+      rev: e2eRev,
+      at: event.at ?? new Date().toISOString(),
+      kind: typeof event.kind === 'string' ? event.kind : 'event'
+    }
+    if (e2eLines >= E2E_FILE_LINES) {
+      try {
+        writeFileSync(`${e2ePath}.1`, '')
+        // Rename, then truncate: the old lines become the previous run's evidence file.
+        appendFileSync(`${e2ePath}.1`, readFileSync(e2ePath, 'utf8'))
+        writeFileSync(e2ePath, '')
+        e2eLines = 0
+      } catch {
+        /* a journal that cannot rotate keeps appending, which is the smaller failure */
+      }
+    }
+    try {
+      appendFileSync(e2ePath, `${JSON.stringify(stamped)}\n`)
+      e2eLines++
+    } catch {
+      /* reported by /review/health: a read-only journal still serves the stream in memory */
+    }
+    e2eEvents.push(stamped)
+    while (e2eEvents.length > E2E_RING) e2eEvents.shift()
+    for (const wake of e2eWaiters) wake()
+    e2eWaiters.clear()
+    return { rev: e2eRev }
+  }
+
+  replayE2e()
+
   /** The picture the console cropped, written where the agent will look for it. */
   function saveShot(noteId: string, dataUrl: unknown) {
     if (typeof dataUrl !== 'string') return null
@@ -451,6 +533,81 @@ export function createReviewApi({
       json(res, status, { ok: false, error })
 
     if (route === 'GET /state') return json(res, 200, state())
+
+    // The e2e stream, with the same held-request shape as /notes: a caller asks for everything
+    // after its cursor and is answered the moment anything (or the timeout) arrives. `/e2e/targets`
+    // is the filtered view — the change hook's answer, which is the question the agent actually has.
+    if (route === 'GET /e2e' || route === 'GET /e2e/targets') {
+      const targetsOnly = url.pathname === '/e2e/targets'
+      const kind = url.searchParams.get('kind')
+      const since = Number(url.searchParams.get('since')) || 0
+      const wait = Math.min(
+        Math.max(Number(url.searchParams.get('wait')) || 0, 0),
+        60_000
+      )
+      const matching = () =>
+        e2eEvents.filter(
+          (event) =>
+            event.rev > since &&
+            (!targetsOnly || event.kind === 'targets') &&
+            (!kind || event.kind === kind)
+        )
+      const answer = (timedOut: boolean) => {
+        const events = timedOut ? [] : matching()
+        json(res, 200, {
+          ok: true,
+          rev: e2eRev,
+          timedOut,
+          // A cursor older than the ring's first event loses the events in between; saying so is
+          // the difference between "nothing happened" and "the reader fell behind".
+          truncated: e2eEvents.length > 0 && since < e2eEvents[0].rev - 1,
+          kinds: timedOut
+            ? []
+            : [...new Set(events.map((event) => event.kind))],
+          events
+        })
+      }
+      if (matching().length || wait === 0) return answer(false)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const wake = (timedOut: boolean) => {
+        if (timer) clearTimeout(timer)
+        e2eWaiters.delete(onEvent)
+        res.removeListener('close', cancel)
+        answer(timedOut)
+      }
+      const onEvent = () => wake(false)
+      const cancel = () => {
+        if (timer) clearTimeout(timer)
+        e2eWaiters.delete(onEvent)
+      }
+      timer = setTimeout(() => wake(true), wait)
+      e2eWaiters.add(onEvent)
+      res.on('close', cancel)
+      return
+    }
+
+    // The reporter's events: one object, or an array of them, so a run can post a batch per test
+    // instead of one request per step.
+    if (route === 'POST /e2e') {
+      return readBody(req).then((body) => {
+        const events = Array.isArray(body) ? body : [body]
+        if (!events.length) return fail(400, 'no events')
+        if (events.length > 1_000)
+          return fail(413, 'at most 1000 events per request')
+        for (const event of events) {
+          if (!event || typeof event !== 'object')
+            return fail(400, 'an event must be an object')
+          if (typeof event.kind !== 'string' || !event.kind)
+            return fail(400, 'an event needs a kind')
+        }
+        const written = events.map((event) => writeE2e(event))
+        json(res, 200, {
+          ok: true,
+          rev: written[written.length - 1].rev,
+          count: events.length
+        })
+      })
+    }
 
     // Notes since a rev, optionally waiting for them: the agent's one request between a reviewer's
     // annotation and the agent reading it. `wait` is capped (a held response is not a webhook and
@@ -830,7 +987,15 @@ export function createReviewApi({
     portOf = next
   }
 
-  return { handler, state, journalPath, shotsDir, writeDiag, setPort }
+  return {
+    handler,
+    state,
+    journalPath,
+    shotsDir,
+    writeDiag,
+    writeE2e,
+    setPort
+  }
 }
 
 export const REVIEW_API_PATHS = [
@@ -851,7 +1016,9 @@ export const REVIEW_API_PATHS = [
   '/done',
   '/decision',
   '/round',
-  '/diag'
+  '/diag',
+  '/e2e',
+  '/e2e/targets'
 ] as const
 
 /** The session record a dev server writes when it listens: what the agent's tools read to find it. */

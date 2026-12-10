@@ -7,11 +7,18 @@ import {
 } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { resolve } from 'node:path'
+import { resolve, relative, sep } from 'node:path'
 import type { Plugin } from 'vite'
 import type { VitrifyPlugin } from '../index.js'
 import { createReviewApi, REVIEW_API_PATHS } from './api.js'
 import { annotatePage } from './annotate.js'
+import {
+  buildIndex,
+  indexStale,
+  matchGlob,
+  resolveTargets,
+  type TargetOverrides
+} from './e2e.js'
 
 /**
  * The review loop as a first-class vitrify plugin.
@@ -52,6 +59,19 @@ export interface ReviewPluginOptions {
   title?: string
   /** Called with the session record once the dev server listens (registry hooks, custom URLs). */
   onSession?: (session: ReviewSessionInfo) => void
+  /**
+   * Which spec files a changed file touches. The route table answers it (a page module renders a
+   * URL, a spec navigates to that URL); `targets` is the authored override for an app whose router
+   * is not a literal table. Defaults are the convention of this repo's own apps.
+   */
+  e2e?: {
+    /** `from` is a path glob, `tests` the spec files it covers. Wins over the derived answer. */
+    targets?: TargetOverrides[]
+    /** The vue-router table, relative to the app root. Default `src/router/routes.ts`. */
+    routes?: string
+    /** Which files are specs. Default: any file named `.spec.` anything, at any depth. */
+    specs?: string
+  }
 }
 
 /**
@@ -133,6 +153,31 @@ type SharedEntry = {
 }
 
 const apisByDir = new Map<string, SharedEntry>()
+
+/** One JSON body, bounded — the same shape `api.ts` reads, kept here for the plugin's own route. */
+function readJson(req: any, limit = 1_000_000): Promise<any> {
+  return new Promise((resolveBody, rejectBody) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        rejectBody(new Error('body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch (err: any) {
+        rejectBody(new Error(`invalid json: ${err?.message ?? err}`))
+      }
+    })
+    req.on('error', rejectBody)
+  })
+}
 
 function sharedApi(
   dir: string,
@@ -262,7 +307,8 @@ export function sessionVerdict(
 export function reviewVitePlugin({
   dir = '.review/default',
   title = 'Review',
-  onSession
+  onSession,
+  e2e = {}
 }: ReviewPluginOptions = {}): Plugin {
   let api: ReturnType<typeof createReviewApi> & {
     sharedPort: { current: number | null }
@@ -272,6 +318,65 @@ export function reviewVitePlugin({
   /** The port the real server bound, once known — fastify mode never has it on Vite's server. */
   let boundPort: number | null = null
   const ROUTES = new Set<string>(REVIEW_API_PATHS)
+  /**
+   * The e2e half: the route table and the specs are read once and re-read only when one of them
+   * changes. The index is built lazily — an app with no e2e suite must not pay a glob at startup.
+   * `pending` coalesces a save that touches five modules into one answer instead of five.
+   */
+  const e2eOptions = {
+    targets: e2e.targets ?? [],
+    routes: e2e.routes ?? 'src/router/routes.ts',
+    specs: e2e.specs ?? '**/*.spec.*'
+  }
+  let e2eIndex: ReturnType<typeof buildIndex> | null = null
+  let e2eIndexBuiltAt = 0
+  let e2eRoot: string | null = null
+  let e2ePending: string[] = []
+  let e2eTimer: ReturnType<typeof setTimeout> | undefined
+  /** The socket the page's own client listens on; set by `configureServer`. */
+  let e2eServer: any = null
+
+  /**
+   * Queue a changed file for the next e2e answer.
+   *
+   * Two roads lead here on purpose: `hotUpdate` covers modules Vite knows, and the watcher covers a
+   * file no module imports (a page nobody has opened yet still has specs). They overlap, so the
+   * queue deduplicates — one save is one answer, whichever road reported it first.
+   */
+  function noteChange(file: string) {
+    if (!api || !e2eRoot) return
+    const rel = relative(e2eRoot, file).split(sep).join('/')
+    if (!rel || rel.startsWith('..')) return
+    // The journal, a build, and dependencies are not app changes worth an answer.
+    if (
+      rel.startsWith('.review/') ||
+      rel.startsWith('node_modules/') ||
+      rel.startsWith('dist/')
+    )
+      return
+    if (rel === e2eOptions.routes || matchGlob(e2eOptions.specs, rel)) {
+      // The index's own inputs changed: drop it, so the next change reads the new table.
+      e2eIndex = null
+      return
+    }
+    if (rel.endsWith('.map')) return
+    if (e2ePending.includes(rel)) return
+    e2ePending.push(rel)
+    if (e2eTimer) return
+    e2eTimer = setTimeout(() => {
+      e2eTimer = undefined
+      const changed = e2ePending
+      e2ePending = []
+      try {
+        e2eServer?.reviewAnswerChanged?.(changed)
+      } catch (err: any) {
+        e2eServer?.config?.logger?.warn?.(
+          `review: e2e answer failed (${err?.message ?? err})`,
+          { timestamp: true }
+        )
+      }
+    }, 120)
+  }
   /** The journal another live server already carries, once that is known — every API path then
    *  answers 409 instead of the dev server refusing to start. See `configureServer`. */
   let foreignLive: { pid?: number; port?: number; url?: string } | null = null
@@ -281,6 +386,8 @@ export function reviewVitePlugin({
     name: 'vitrify-review',
     apply: 'serve',
     configureServer(server) {
+      e2eServer = server
+      e2eRoot = server.config.root
       const journalDir = resolve(server.config.root, dir)
       mkdirSync(journalDir, { recursive: true })
       const sessionFile = resolve(journalDir, 'session.json')
@@ -314,6 +421,32 @@ export function reviewVitePlugin({
       server.middlewares.use((req: any, res: any, next: any) => {
         const pathname = new URL(req.url, 'http://localhost').pathname
         if (!ROUTES.has(pathname)) return next()
+        // `POST /e2e/targets` is the plugin's question, not the journal's: the route table and the
+        // spec text live in this process, so the index answers it and the API only streams.
+        if (req.method === 'POST' && pathname === '/e2e/targets') {
+          readJson(req)
+            .then((body) => {
+              const answer = (server as any).reviewAnswerTargets?.(body) ?? {
+                ok: false,
+                error: 'the e2e index is not ready'
+              }
+              res.writeHead(answer.ok ? 200 : 400, {
+                'content-type': 'application/json',
+                'cache-control': 'no-store'
+              })
+              res.end(JSON.stringify(answer))
+            })
+            .catch((err: any) => {
+              res.writeHead(400, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: err?.message ?? 'unreadable body'
+                })
+              )
+            })
+          return
+        }
         // A journal another live server is writing: refuse the API and leave the app alone. The
         // alternative was a throw inside `configureServer`, which took the whole dev server down.
         if (foreignLive) {
@@ -343,6 +476,88 @@ export function reviewVitePlugin({
           origin: data?.origin ?? null
         })
       })
+      /**
+       * Compute the targets for a batch of changed files and hand them to the stream.
+       *
+       * The index is re-read here, not per change: a save costs a map lookup, and a routes or specs
+       * edit costs one directory read. Nothing is written to the journal until there is an answer.
+       */
+      const answerChanged = (changed: string[]) => {
+        if (!api || !changed.length) return null
+        const root = e2eRoot ?? server.config.root
+        try {
+          // The index is not rebuilt per change, but it must not answer from a stale route table
+          // either: a monorepo usually has the specs outside the dev server's root, so the watcher
+          // cannot promise it saw the spec that was just written.
+          if (
+            e2eIndex &&
+            indexStale({
+              root,
+              routesFile: e2eOptions.routes,
+              specsGlob: e2eOptions.specs,
+              builtAt: e2eIndexBuiltAt
+            })
+          ) {
+            e2eIndex = null
+          }
+          if (!e2eIndex) {
+            e2eIndex = buildIndex({
+              root,
+              routesFile: e2eOptions.routes,
+              specsGlob: e2eOptions.specs
+            })
+            e2eIndexBuiltAt = Date.now()
+          }
+        } catch (err: any) {
+          // A route table that cannot be read is a reason to answer with nothing, not to kill a
+          // dev server: the reviewer's page and the agent's edits must keep working.
+          server.config.logger.warn(
+            `review: e2e index unavailable (${err?.message ?? err})`,
+            { timestamp: true }
+          )
+          return null
+        }
+        const index = e2eIndex
+        const targets = resolveTargets({
+          changed,
+          routes: index.routes,
+          specs: index.specs,
+          overrides: e2eOptions.targets
+        })
+        const payload = {
+          kind: 'targets',
+          ...targets,
+          unparsed: index.routes.unparsed,
+          missing: index.missing
+        }
+        api.writeE2e(payload)
+        e2eServer?.ws?.send({
+          type: 'custom',
+          event: 'vitrify-review:e2e',
+          data: payload
+        })
+        return targets
+      }
+      // The agent's own question, for a change it saw before this server did: "given these files,
+      // which specs?" answered now, and appended to the stream so the console sees it too.
+      const answerRoute = (body: any) => {
+        const changed = Array.isArray(body?.changed)
+          ? body.changed.map(String)
+          : []
+        if (!changed.length)
+          return { ok: false, error: 'changed: [paths] is required' }
+        const targets = answerChanged(changed)
+        if (!targets)
+          return { ok: false, error: 'the e2e index is unavailable' }
+        return { ok: true, ...targets }
+      }
+      ;(server as any).reviewAnswerChanged = answerChanged
+      ;(server as any).reviewAnswerTargets = answerRoute
+      // A file Vite does not track as a module — a page nothing imports yet, a spec that was just
+      // added — never reaches `hotUpdate`. The watcher is the second source, and `noteChange`
+      // deduplicates the overlap.
+      server.watcher.on('change', (file) => noteChange(file))
+      server.watcher.on('add', (file) => noteChange(file))
       // The session is written when the port exists, not at configure time. In a fastify run the
       // listening server is not Vite's, so this can also be called from outside (`announceSession`)
       // with the address the real server bound; `server.httpServer` then still answers, because
@@ -403,6 +618,14 @@ export function reviewVitePlugin({
       if (server.httpServer?.listening) announce()
       else server.httpServer?.once('listening', announce)
     },
+    // A changed file that a spec covers is the question this loop could not answer before: the
+    // route table says which URL the module renders, the specs say which URLs they exercise, and the
+    // answer goes to the e2e stream where the console and the agent both read it. `hotUpdate` is
+    // Vite 6+'s name for the legacy `handleHotUpdate`; vitrify runs Vite 8, and the legacy name is on
+    // its future-deprecation list.
+    async hotUpdate({ file }: any) {
+      noteChange(file)
+    },
     // The capture script rides in as a module the dev server serves itself — no file on disk, and
     // the HTML transform stays one line.
     resolveId(id: string) {
@@ -437,6 +660,8 @@ export function reviewVitePlugin({
   reviewPlugin.announceSession = (address) => announceSession?.(address)
   return reviewPlugin
 }
+
+export { ReviewReporter } from './reporter.js'
 
 /** The vitrify shape: `{ plugin: ReviewPlugin, options: { dir, title } }` in a vitrify config. */
 export const ReviewPlugin: VitrifyPlugin<ReviewPluginOptions> = async ({
