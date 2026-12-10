@@ -643,7 +643,22 @@ export function reviewVitePlugin({
           url: `${scheme}://localhost:${bound.port}`,
           dir: journalDir,
           title,
-          at: new Date().toISOString()
+          at: new Date().toISOString(),
+          // What a consumer needs so it never guesses a path or a port: the same origin answers all
+          // of them, and the journal's sibling files are where the rest of the record lives.
+          api: {
+            state: `${scheme}://localhost:${bound.port}/state`,
+            notes: `${scheme}://localhost:${bound.port}/notes?since=0&wait=0`,
+            e2e: `${scheme}://localhost:${bound.port}/e2e?since=0&wait=0`,
+            targets: `${scheme}://localhost:${bound.port}/e2e/targets`,
+            annotate: `${scheme}://localhost:${bound.port}/annotate`,
+            browser: `${scheme}://localhost:${bound.port}/review/browser`,
+            files: {
+              journal: `${journalDir}/journal.jsonl`,
+              e2e: `${journalDir}/e2e.jsonl`,
+              diag: `${journalDir}/diag.jsonl`
+            }
+          }
         }
         const write = () => {
           boundPort = bound.port

@@ -134,6 +134,42 @@ support that transport, while its stdio mode is launched by the agent anyway. Th
 only the app's dev server can provide, so that is the part it publishes. An app with no Playwright
 gets `501` and the install command, never a downloaded second copy.
 
+## The loop's five commands
+
+Everything a review loop needs answers on the dev server's own origin; `session.json` names the port
+and lists the URLs, so nothing is typed twice.
+
+```sh
+dir=.review/default; url=$(node -p "require('./$dir/session.json').url")   # never a typed port
+
+# 1 what the agent changed, and which specs cover it
+curl -s -X POST -H 'content-type: application/json' -d '{"changed":["src/pages/X.vue"]}' $url/e2e/targets
+#   -> {"ok":true,"tests":[{"file":"…","rule":"route"}],"unmapped":[]}
+#      `unmapped` is a finding about coverage, not a tool failure.
+
+# 2 the run of those specs (its reporter posts progress to POST /e2e)
+cd packages/api && E2E_OWN_STACK=0 PETBOARDING_E2E_BASE_URL=$url REVIEW_URL=$url \
+  pnpm exec playwright test <the files from 1>
+
+# 3 read the run back, from a cursor (both the agent and the console hold one)
+curl -s "$url/e2e?since=0&wait=30000"        # kind=targets|test|step|run
+
+# 4 annotate the page, signed in, anchored and cropped by the plugin
+curl -s -X POST -H 'content-type: application/json' \
+  -d '{"page":"/employee/agenda","locator":".q-header","comment":"…"}' $url/annotate
+
+# 5 lend the agent a browser on the app's origin
+curl -s -X POST $url/review/browser          # -> {cdp, mcp}
+```
+
+**Keep a run's artefacts out of the dev server's watched root.** A report or an auth state written
+under the root restarts fastify mid-run (`ERR_CONNECTION_REFUSED`, then 401 on the next file); the
+plugin ignores the usual artefact paths, but a suite that writes somewhere new should point at `/tmp`.
+
+**A clean database before a run**, not after a failure: a seed is idempotent by design, so a second
+run inherits the first run's rows. Drop, migrate, seed — with the dev server stopped, because a schema
+drop under a live pool answers `500` until it reconnects.
+
 ## One journal, one writer — and how that is decided
 
 `session.json` is written when the dev server listens (pid, port, url). On the next start the plugin
