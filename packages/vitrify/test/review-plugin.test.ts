@@ -42,6 +42,16 @@ beforeAll(async () => {
     join(appDir, 'src', 'main.js'),
     "document.getElementById('app').textContent = 'mounted'\n"
   )
+  // The two shapes the capture tag has to land in: a document with a head, and a fragment with
+  // neither head nor body — Vite's own `injectTo: 'head'` has a fallback for the second.
+  await writeFile(
+    join(appDir, 'with-head.html'),
+    '<!doctype html><html><head><title>head</title></head><body><p>x</p></body></html>'
+  )
+  await writeFile(
+    join(appDir, 'fragment.html'),
+    '<!doctype html><div id="fragment">no head, no body</div>'
+  )
   server = await createViteServer({
     configFile: false,
     root: appDir,
@@ -798,4 +808,51 @@ test('the plugin is absent from a production build, by the factory and by the ho
   } as any)
   expect(served.plugins?.length).toBe(1)
   expect(reviewVitePlugin().apply).toBe('serve')
+})
+
+test('the capture script lands exactly once, whatever the document looks like', async () => {
+  // Through a real dev server, because the placement is Vite's: a `tags` descriptor is injected
+  // before `</head>`, else before `<body>`, else after the doctype. Writing the tag into `html`
+  // as well is what produced two copies of the capture module on one page.
+  const count = (html: string) =>
+    html.split('<script type="module" src="/@vitrify-review-client">').length -
+    1
+  const documents: [string, string][] = [
+    ['/', 'the app wins'],
+    ['/with-head.html', '<p>x</p>'],
+    ['/fragment.html', 'no head, no body']
+  ]
+  for (const [path, marker] of documents) {
+    const html = await (await fetch(`${base}${path}`)).text()
+    expect(count(html), `${path} must carry the capture script once`).toBe(1)
+    expect(html, `${path} keeps its own markup`).toContain(marker)
+  }
+})
+
+test('the hook returns the html untouched and lets Vite place the tag', async () => {
+  const { reviewVitePlugin } =
+    await import('../src/node/plugins/review/index.js')
+  const plugin: any = reviewVitePlugin()
+  const transform = plugin.transformIndexHtml
+  const call = typeof transform === 'function' ? transform : transform.handler
+  const out = call('<!doctype html><div>fragment</div>')
+  expect(out.html, 'the hook must not rewrite the document').toBe(
+    '<!doctype html><div>fragment</div>'
+  )
+  expect(out.tags, 'one descriptor, injected into the head by Vite').toEqual([
+    {
+      tag: 'script',
+      attrs: { type: 'module', src: '/@vitrify-review-client' },
+      injectTo: 'head'
+    }
+  ])
+  // A document that already carries the tag is left alone: a second copy would double every
+  // report the page makes.
+  expect(
+    call(
+      '<html><head><script src="/@vitrify-review-client"></script></head></html>'
+    )
+  ).toBe(
+    '<html><head><script src="/@vitrify-review-client"></script></head></html>'
+  )
 })

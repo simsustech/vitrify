@@ -719,19 +719,23 @@ export function reviewVitePlugin({
       return null
     },
     // One hook for both shapes: a plain dev server (Vite owns the document) and an SSR render
-    // (the template comes from a build). Vite injects the returned tag; the string replacement
-    // covers a document Vite builds but does not inject into.
+    // (the template comes from a build). Vite injects the returned `tags` descriptor itself, so
+    // this hook never rewrites the document.
     transformIndexHtml(html: string) {
-      const tag =
-        '<script type="module" src="/@vitrify-review-client"></script>'
+      // Vite places a `tags` descriptor itself, and it handles every shape: before `</head>`,
+      // else before `<body>`, else after the doctype or at the start of the document
+      // (`injectToHead` in Vite's html plugin). Writing the tag into `html` as well injected it
+      // twice on a document that has a head — two copies of the capture module on one page — and
+      // hand-rolling the fallbacks duplicated logic Vite already has, with the artefact of a
+      // head-less fragment getting the script at the end of the body instead of at the start.
       if (html.includes('@vitrify-review-client')) return html
       return {
-        html: html.replace('</head>', `    ${tag}\n  </head>`),
+        html,
         tags: [
           {
             tag: 'script',
             attrs: { type: 'module', src: '/@vitrify-review-client' },
-            injectTo: 'head'
+            injectTo: 'head' as const
           }
         ]
       }
