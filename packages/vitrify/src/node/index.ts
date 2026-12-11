@@ -14,6 +14,33 @@ import fs from 'fs'
 import { readFileSync } from 'fs'
 import { builtinModules } from 'node:module'
 import { visualizer } from 'rollup-plugin-visualizer'
+/**
+ * Paths a dev server should not restart for: a run's artefacts, not the app.
+ *
+ * Exported so the rule is testable without a dev server: the failure it prevents is a restart in
+ * the middle of a run, which is exactly the state a unit test cannot reproduce.
+ */
+export const RUN_ARTEFACT_SEGMENTS = [
+  'playwright-report',
+  'test-results',
+  '.review',
+  'coverage',
+  '.auth',
+  'pw-report',
+  'pw-results'
+]
+
+export function isRunArtefact(file: string): boolean {
+  if (!file) return false
+  const path = file.split('\\').join('/')
+  for (const segment of RUN_ARTEFACT_SEGMENTS) {
+    if (path.includes(`/${segment}/`) || path.endsWith(`/${segment}`))
+      return true
+  }
+  // A generated report sits beside the code, not inside a directory.
+  return /\/(test-results|playwright-report)[^/]*\.(json|html|xml)$/.test(path)
+}
+
 import { fileURLToPath } from 'url'
 import type {
   StaticImports,
@@ -423,7 +450,13 @@ export const baseConfig = async ({
 
         return
       },
-      async handleHotUpdate({ server }) {
+      async handleHotUpdate({ server, file }) {
+        // A run's own artefacts are not app source. `vitrify dev` restarts fastify on any file
+        // change under its root, and a Playwright run writes its report, its screenshots and its
+        // captured auth states into exactly that tree — so the server bounced while the suite was
+        // talking to it (measured: `ERR_CONNECTION_REFUSED` mid-spec, and the next file 401'ing
+        // because the restart lost the in-flight session).
+        if (isRunArtefact(file)) return
         if (server.fastifyRestart) await server.fastifyRestart()
       },
       configureServer(server) {

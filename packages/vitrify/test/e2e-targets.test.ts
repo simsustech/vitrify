@@ -364,3 +364,24 @@ test('the review lends no browser without one installed, and says how to get one
   const body = await started.json()
   expect(body.error).toContain('playwright')
 })
+
+test("a run's artefacts do not restart the dev server, and source does", async () => {
+  const { isRunArtefact } = await import('../src/node/index.js')
+  // A Playwright run writes its report, its screenshots and its auth states under the root the dev
+  // server watches; each of those used to bounce fastify mid-run.
+  for (const path of [
+    '/app/packages/api/playwright-report/index.html',
+    '/app/packages/api/test-results/state/check.png',
+    '/app/packages/api/tests/e2e/.auth/admin.json',
+    '/app/.review/dev/journal.jsonl',
+    '/app/packages/api/test-results.json'
+  ])
+    expect(isRunArtefact(path), path).toBe(true)
+  // Real source keeps restarting the server: that is the whole point of the hook.
+  for (const path of [
+    '/app/packages/api/src/setup.ts',
+    '/app/packages/app/src/pages/IndexPage.vue',
+    '/app/packages/api/playwright.config.ts'
+  ])
+    expect(isRunArtefact(path), path).toBe(false)
+})
