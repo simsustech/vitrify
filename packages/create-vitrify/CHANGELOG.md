@@ -1,5 +1,12 @@
 # create-vitrify
 
+## 0.8.11
+
+### Patch Changes
+
+- Updated dependencies [420054e]
+  - @vitrify/tools@0.5.8
+
 ## 0.8.10
 
 ### Patch Changes
