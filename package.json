@@ -18,7 +18,8 @@
     "lint:fix": "oxlint packages/*/src/ --fix",
     "test:vitrify": "cd packages/vitrify && pnpm run test",
     "test:create-vitrify": "cd packages/create-vitrify && pnpm run test",
-    "test": "run-s test:vitrify test:create-vitrify"
+    "test": "run-s test:tools test:vitrify test:create-vitrify",
+    "test:tools": "cd packages/tools && pnpm run test"
   },
   "devDependencies": {
     "@changesets/cli": "^3.1.0",

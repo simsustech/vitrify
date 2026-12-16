@@ -43,7 +43,8 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "test": "vitest run test/"
   },
   "dependencies": {
     "handlebars": "^4.7.10"
@@ -51,7 +52,8 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=24.0.0"
