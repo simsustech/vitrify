@@ -26,4 +26,12 @@ describe('readEnv', () => {
   it('answers nothing when neither source has the key', () => {
     expect(readEnv('MISSING', {}, {})).toBeUndefined()
   })
+
+  // 0.5.7 shipped without defaults, so a build with no injected `import.meta.env` threw
+  // "Cannot read properties of undefined" for every key the process does not set.
+  it('survives a source that is not there at all', () => {
+    expect(readEnv('MISSING', {})).toBeUndefined()
+    expect(readEnv('MISSING')).toBeUndefined()
+    expect(readEnv('VITE_LANG', { VITE_LANG: 'nl-NL' })).toBe('nl-NL')
+  })
 })

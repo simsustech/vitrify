@@ -10,8 +10,10 @@ import { readFileSync } from 'fs'
  */
 export const readEnv = (
   envVar: string,
-  runtime: NodeJS.ProcessEnv,
-  baked: Record<string, string | undefined>
+  runtime: NodeJS.ProcessEnv = {},
+  // A build that injects no `import.meta.env` (a plain server, e.g. this api's) passes `undefined`,
+  // and reading through it threw for every key that the process does not set (0.5.7).
+  baked: Record<string, string | undefined> = {}
 ) => runtime[envVar] || runtime[`${envVar}_FILE`] || baked[envVar]
 
 const env = {
