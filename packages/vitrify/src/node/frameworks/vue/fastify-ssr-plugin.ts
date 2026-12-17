@@ -161,6 +161,10 @@ const ssrPluginBody: FastifyPluginAsync<FastifySsrOptions> = async (
       wildcard: false,
       index: false,
       preCompressed: true,
+      // the app's assets are served by the route this plugin adds below, so the reply decorator is
+      // not needed: without this, an api that also serves static files (a library shipping its own
+      // interaction pages, say) dies with "The decorator 'sendFile' has already been added!"
+      decorateReply: false,
       prefix: options.baseUrl
     })
 
