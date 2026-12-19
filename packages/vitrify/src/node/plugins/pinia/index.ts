@@ -69,9 +69,18 @@ const piniaColadaonAppRenderedHook: OnAppRenderedHook = async ({
     if (ssrContext.initialState.pinia?._pc_query) {
       delete ssrContext.initialState.pinia._pc_query
     }
-    ssrContext.initialState.piniaColada = app.runWithContext(() =>
+    // This hook is stringified into the generated virtual entry, so it cannot call a module-level
+    // helper: pending entries are dropped here before State json serialization turns undefined data
+    // into null. Settled entries (including an explicit null) pass through unchanged.
+    const serialized = app.runWithContext(() =>
       serializeQueryCache(useQueryCache(ssrContext.pinia))
     )
+    for (const key of Object.keys(serialized)) {
+      const entry = serialized[key]
+      if (!Array.isArray(entry) || entry[0] !== undefined || entry[1]) continue
+      delete serialized[key]
+    }
+    ssrContext.initialState.piniaColada = serialized
   }
 }
 

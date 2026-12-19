@@ -1,5 +1,6 @@
 import type { OnAppRenderedHook } from '../../vitrify-config.js'
-import { useQueryCache, serializeQueryCache } from '@pinia/colada'
+import { useQueryCache } from '@pinia/colada'
+import { serializeColadaCache } from './piniaColadaCache.js'
 
 const piniaColadaonAppRenderedHook: OnAppRenderedHook = async ({
   app,
@@ -12,7 +13,7 @@ const piniaColadaonAppRenderedHook: OnAppRenderedHook = async ({
       delete ssrContext.initialState.pinia._pc_query
     }
     ssrContext.initialState.piniaColada = app.runWithContext(() =>
-      serializeQueryCache(useQueryCache())
+      serializeColadaCache(useQueryCache())
     )
   }
 }
