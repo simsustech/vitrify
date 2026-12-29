@@ -30,7 +30,7 @@
     "test": "echo \"Error: no test specified\" && exit 0"
   },
   "dependencies": {
-    "@inquirer/prompts": "^9.0.0",
+    "@inquirer/prompts": "^10.0.3",
     "@vitrify/tools": "workspace:*",
     "handlebars": "^4.7.10",
     "latest-version": "^9.0.0",
@@ -38,10 +38,10 @@
   },
   "devDependencies": {
     "@types/minimist": "^1.2.5",
-    "@types/node": "^26.6.11",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2",
-    "vue": "^3.5.47"
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vue": "^3.5.48"
   },
   "engines": {
     "node": ">=24.0.0"
