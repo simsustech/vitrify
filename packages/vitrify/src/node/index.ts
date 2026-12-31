@@ -107,7 +107,10 @@ const moduleChunks: Record<string, string[]> = {
   vueShared: ['@vue/shared'],
   vueServerRenderer: ['@vue/server-renderer'],
   vueCompiler: ['@vue/compiler'],
-  vueRouter: ['vue-router'],
+  // nostics is vue-router's diagnostics reporter; grouping it with the router keeps it out of the
+  // vendor chunk, which the router imports — the split pair is an ESM cycle that fails at server
+  // import (`an is not a function`).
+  vueRouter: ['vue-router', 'nostics'],
   // pinia in its own chunk. Precise package-boundary patterns (not '/pinia/')
   // so pnpm's directory hashes (e.g. ..._@pinia+colada@1.4.2_pinia@4.0.3_...)
   // don't drag unrelated modules (vitrify's main.ts, the uno.css entry) in.
